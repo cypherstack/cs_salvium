@@ -3,8 +3,16 @@ import 'dart:io';
 import 'env.dart';
 
 /// run a system process
-Future<void> runAsync(String command, List<String> arguments) async {
-  final process = await Process.start(command, arguments);
+Future<void> runAsync(
+  String command,
+  List<String> arguments, {
+  Map<String, String>? environment,
+}) async {
+  final process = await Process.start(
+    command,
+    arguments,
+    environment: environment,
+  );
 
   process.stdout.transform(SystemEncoding().decoder).listen((data) {
     l('[stdout]: $data');

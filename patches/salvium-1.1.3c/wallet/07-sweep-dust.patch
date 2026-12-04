@@ -1,0 +1,430 @@
+Subject: [PATCH] wallet2: "send all" leaves coins that cannot pay their own fee
+
+Coins worth less than the fee they add made "send all" fail with an unbalanced transaction. They stay in the wallet
+now. With a coin selection the error says that the selected coins cannot pay their own fee. Better grouping above
+64 coins.
+
+Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory, in name order.
+---
+--- a/salvium/src/carrot_impl/tx_proposal_utils.cpp
++++ b/salvium/src/carrot_impl/tx_proposal_utils.cpp
+@@ -611,6 +611,10 @@
+                 amount_ptrs.push_back(&normal_payment_proposal.amount);
+         std::shuffle(amount_ptrs.begin(), amount_ptrs.end(), crypto::random_device{});
+ 
++        // the inputs must pay the fee (else the difference below wraps around)
++        if (input_sum_amount <= fee)
++            throw sweep_fee_error("coins too small to pay their fee");
++
+         // disburse amount equally amongst modifiable amounts
+         const boost::multiprecision::uint128_t output_sum_amount = input_sum_amount - fee;
+         const rct::xmr_amount minimum_sweep_amount =
+--- a/salvium/src/carrot_impl/tx_proposal_utils.h
++++ b/salvium/src/carrot_impl/tx_proposal_utils.h
+@@ -38,11 +38,15 @@
+ 
+ //standard headers
+ #include <cstddef>
++#include <stdexcept>
+ 
+ //forward declarations
+ 
+ namespace carrot
+ {
++// the coins of a sweep are worth less than the fee of the transaction(s) they would make
++class sweep_fee_error : public std::runtime_error { using std::runtime_error::runtime_error; };
++
+ struct CarrotSelectedInput
+ {
+     rct::xmr_amount amount;
+--- a/salvium/src/wallet/tx_builder.cpp
++++ b/salvium/src/wallet/tx_builder.cpp
+@@ -52,7 +52,10 @@
+ //third party headers
+ 
+ //standard headers
++#include <algorithm>
++#include <functional>
+ #include <iterator>
++#include <random>
+ #include <set>
+ 
+ #undef MONERO_DEFAULT_LOG_CATEGORY
+@@ -889,6 +892,184 @@
+         top_block_index);
+ }
+ //-------------------------------------------------------------------------------------------------------------------
++//-------------------------------------------------------------------------------------------------------------------
++//BEGIN split_sweep_coins
++// Splits coins over n_groups transactions of at most `cap` inputs each, so that every transaction can pay its fee
++// (fee_for(number of inputs)) and leaves at least min_out.  Returns the coins (indices into `amounts`) of each
++// group, or nothing if no such split was found.
++// Largest first, a coin worth more than the fee its input adds goes to the poorest group with room; one worth less
++// goes to the richest.  If that, and the plain cut in the order given, leave a transaction short, a local search
++// (moving and swapping coins between groups, fixed seed) looks for a split that pays.
++static std::vector<std::vector<size_t>> split_sweep_coins(const std::vector<uint64_t> &amounts,
++    const size_t n_groups,
++    const size_t cap,
++    const std::function<uint64_t(size_t)> &fee_for,
++    const uint64_t min_out)
++{
++    using int128 = boost::multiprecision::int128_t;
++    const size_t n = amounts.size();
++    if (n_groups == 0 || cap == 0 || n < n_groups || n > n_groups * cap)
++        return {};
++
++    // what a transaction with s inputs must take in
++    std::vector<int128> need(cap + 1, 0);
++    for (size_t s = 1; s <= cap; ++s)
++        need[s] = int128(fee_for(s)) + min_out;
++    const uint64_t fee_1 = fee_for(1), fee_2 = fee_for(2);
++    const uint64_t input_fee = fee_2 > fee_1 ? fee_2 - fee_1 : 0;
++
++    std::vector<size_t> group_of(n, 0);
++    std::vector<int128> sum(n_groups, 0);
++    std::vector<size_t> size(n_groups, 0);
++    const auto shortfall = [&](const int128 &s, const size_t sz) -> int128 {
++        const int128 d = need[sz] - s;
++        return d > 0 ? d : int128(0);
++    };
++    const auto total_shortfall = [&]() {
++        int128 d = 0;
++        for (size_t g = 0; g < n_groups; ++g)
++            d += shortfall(sum[g], size[g]);
++        return d;
++    };
++    const auto assign = [&](const std::vector<size_t> &group) {
++        std::fill(sum.begin(), sum.end(), int128(0));
++        std::fill(size.begin(), size.end(), size_t(0));
++        for (size_t i = 0; i < n; ++i)
++        {
++            group_of[i] = group[i];
++            sum[group[i]] += amounts[i];
++            ++size[group[i]];
++        }
++    };
++    const auto result = [&]() {
++        std::vector<std::vector<size_t>> groups(n_groups);
++        for (size_t i = 0; i < n; ++i)
++            groups[group_of[i]].push_back(i);
++        return groups;
++    };
++    // cut a sequence of coins into blocks of cap, the last ones as small as the number of groups allows
++    const auto cut = [&](const std::vector<size_t> &order) {
++        std::vector<size_t> group(n, 0);
++        size_t at = 0;
++        for (size_t g = 0; g < n_groups; ++g)
++        {
++            const size_t room = n - at - (n_groups - 1 - g);
++            const size_t take = std::min(cap, room);
++            for (size_t k = 0; k < take; ++k)
++                group[order[at++]] = g;
++        }
++        return group;
++    };
++
++    // 1. the greedy split
++    std::vector<size_t> by_amount(n);
++    for (size_t i = 0; i < n; ++i)
++        by_amount[i] = i;
++    std::stable_sort(by_amount.begin(), by_amount.end(), [&](const size_t a, const size_t b) { return amounts[a] > amounts[b]; });
++    std::vector<size_t> greedy(n, 0);
++    {
++        std::vector<int128> surplus(n_groups, 0);
++        std::vector<size_t> count(n_groups, 0);
++        for (const size_t i : by_amount)
++        {
++            const bool pays_for_itself = amounts[i] > input_fee;
++            size_t best = n_groups;
++            for (size_t g = 0; g < n_groups; ++g)
++            {
++                if (count[g] >= cap)
++                    continue;
++                if (best == n_groups || (pays_for_itself ? surplus[g] < surplus[best] : surplus[g] > surplus[best]))
++                    best = g;
++            }
++            greedy[i] = best;
++            ++count[best];
++            surplus[best] += int128(amounts[i]) - input_fee;
++        }
++        // the greedy split may leave a group empty only if there are more groups than coins would fill
++        for (size_t g = 0; g < n_groups; ++g)
++            if (count[g] == 0)
++                greedy = cut(by_amount);
++    }
++    assign(greedy);
++    int128 best_short = total_shortfall();
++    if (best_short == 0)
++        return result();
++
++    // 2. the plain cut in the order given
++    std::vector<size_t> given(n);
++    for (size_t i = 0; i < n; ++i)
++        given[i] = i;
++    const std::vector<size_t> plain = cut(given);
++    assign(plain);
++    if (total_shortfall() == 0)
++        return result();
++    std::vector<size_t> best = greedy;
++    if (total_shortfall() < best_short)
++    {
++        best_short = total_shortfall();
++        best = plain;
++    }
++
++    // 3. local search, from the better of the two and then from shuffled cuts
++    std::mt19937_64 rng(0x5a17c0de5a17c0deULL);
++    for (size_t attempt = 0; attempt < 8; ++attempt)
++    {
++        if (attempt == 0)
++        {
++            assign(best);
++        }
++        else
++        {
++            std::vector<size_t> order(n);
++            for (size_t i = 0; i < n; ++i)
++                order[i] = i;
++            std::shuffle(order.begin(), order.end(), rng);
++            assign(cut(order));
++        }
++        int128 d = total_shortfall();
++        for (size_t iter = 0; iter < 30000 && d > 0; ++iter)
++        {
++            const size_t i = rng() % n;
++            const size_t a = group_of[i];
++            if (rng() & 1)
++            {
++                // move coin i to another group with room
++                const size_t b = rng() % n_groups;
++                if (b == a || size[a] <= 1 || size[b] >= cap)
++                    continue;
++                const int128 nd = d - shortfall(sum[a], size[a]) - shortfall(sum[b], size[b])
++                    + shortfall(sum[a] - amounts[i], size[a] - 1) + shortfall(sum[b] + amounts[i], size[b] + 1);
++                if (nd > d)
++                    continue;
++                sum[a] -= amounts[i]; --size[a]; sum[b] += amounts[i]; ++size[b];
++                group_of[i] = b;
++                d = nd;
++            }
++            else
++            {
++                // swap coin i with a coin of another group
++                const size_t j = rng() % n;
++                const size_t b = group_of[j];
++                if (a == b || amounts[i] == amounts[j])
++                    continue;
++                const int128 nd = d - shortfall(sum[a], size[a]) - shortfall(sum[b], size[b])
++                    + shortfall(sum[a] - amounts[i] + amounts[j], size[a]) + shortfall(sum[b] - amounts[j] + amounts[i], size[b]);
++                if (nd > d)
++                    continue;
++                sum[a] += int128(amounts[j]) - amounts[i];
++                sum[b] += int128(amounts[i]) - amounts[j];
++                group_of[i] = b;
++                group_of[j] = a;
++                d = nd;
++            }
++        }
++        if (d == 0)
++            return result();
++    }
++    return {};
++}
++//END split_sweep_coins
++//-------------------------------------------------------------------------------------------------------------------
+ std::vector<carrot::CarrotTransactionProposalV1> make_carrot_transaction_proposals_wallet2_sweep_all(
+     wallet2 &w,
+     const rct::xmr_amount only_below,
+@@ -944,79 +1125,102 @@
+         __func__ << ": a selected coin cannot be spent now (locked, already spent or not in this account)");
+     CHECK_AND_ASSERT_THROW_MES(!input_key_images.empty(), __func__ << ": no usable transfers to sweep");
+ 
+-    // More than CARROT_MAX_TX_INPUTS coins make several transactions, and each pays its own fee.  Largest
+-    // first, a coin worth more than the fee its input adds goes to the poorest group with room; one worth
+-    // less goes to the richest.
+-    std::vector<std::size_t> group_sizes;
+-    const size_t n_candidates = input_key_images.size();
+-    if (n_candidates > carrot::CARROT_MAX_TX_INPUTS)
++    // The coins go into as few transactions as possible (CARROT_MAX_TX_INPUTS inputs at most), and each
++    // transaction pays its own fee.
++    const size_t max_inputs = carrot::CARROT_MAX_TX_INPUTS;
++    // a fee in SAL1 only; the fee of any other asset is paid separately
++    const bool fee_in_input_asset = asset_type == "SAL1";
++    // outputs of one transaction: the destinations plus the change the sweep builder adds
++    const auto fee_for = [&](const size_t n_ins) -> uint64_t {
++        return fee_in_input_asset
++            ? carrot::get_carrot_tx_fee(n_ins, n_dests_per_tx + 1, extra.size(), fee_per_weight, fee_quantization_mask)
++            : 0;
++    };
++    const auto amount_of = [&](const crypto::key_image &ki) -> rct::xmr_amount {
++        return transfers.at(unburned_transfers_by_key_image.at(ki)).amount();
++    };
++
++    // Puts the coins in the order of their transactions (group_sizes: the inputs of each; empty for one
++    // transaction).  False if a transaction cannot pay its fee.
++    const auto arrange = [&](const std::vector<crypto::key_image> &coins,
++        std::vector<crypto::key_image> &ordered, std::vector<std::size_t> &group_sizes) -> bool
+     {
+-        // outputs of one transaction: the destinations plus the change the sweep builder adds
+-        const auto fee_for = [&](const size_t n_ins) {
+-            return carrot::get_carrot_tx_fee(n_ins, n_dests_per_tx + 1, extra.size(), fee_per_weight, fee_quantization_mask);
+-        };
+-        const auto amount_of = [&](const crypto::key_image &ki) {
+-            return transfers.at(unburned_transfers_by_key_image.at(ki)).amount();
+-        };
+-        const std::vector<crypto::key_image> received_order = input_key_images;
+-        const rct::xmr_amount input_fee = fee_for(2) - fee_for(1);
++        group_sizes.clear();
++        if (coins.size() <= max_inputs)
++        {
++            boost::multiprecision::int128_t sum = 0;
++            for (const crypto::key_image &ki : coins)
++                sum += amount_of(ki);
++            if (sum < boost::multiprecision::int128_t(fee_for(coins.size())) + n_dests_per_tx)
++                return false;
++            ordered = coins;
++            return true;
++        }
++        std::vector<uint64_t> amounts;
++        amounts.reserve(coins.size());
++        for (const crypto::key_image &ki : coins)
++            amounts.push_back(amount_of(ki));
++        const auto groups = split_sweep_coins(amounts, div_ceil<size_t>(coins.size(), max_inputs), max_inputs, fee_for, n_dests_per_tx);
++        if (groups.empty())
++            return false;
++        ordered.clear();
++        for (const std::vector<size_t> &group : groups)
++        {
++            group_sizes.push_back(group.size());
++            for (const size_t i : group)
++                ordered.push_back(coins.at(i));
++        }
++        return true;
++    };
+ 
++    std::vector<crypto::key_image> ordered;
++    std::vector<std::size_t> group_sizes;
++    if (!arrange(input_key_images, ordered, group_sizes))
++    {
++        // Selected coins are all spent or none (an error): never leave one out and report success.
++        if (!preferred_key_images.empty())
++        {
++            MWARNING(__func__ << ": the " << input_key_images.size() << " selected coins cannot pay their own fee");
++            throw carrot::sweep_fee_error("the selected coins cannot pay their own fee");
++        }
++        // Some transaction cannot pay its fee (many coins that are worth less than the fee their input
++        // adds, "dust").  Leave those out when another coin remains, and then, if the rest still cannot
++        // pay, the smallest coins that would need one transaction more: it costs a fee of its own.
+         std::vector<std::pair<rct::xmr_amount, crypto::key_image>> by_amount;
+-        by_amount.reserve(n_candidates);
++        by_amount.reserve(input_key_images.size());
+         for (const crypto::key_image &ki : input_key_images)
+             by_amount.emplace_back(amount_of(ki), ki);
+         std::stable_sort(by_amount.begin(), by_amount.end(),
+             [](const auto &a, const auto &b) { return a.first > b.first; });
+-
+-        const size_t n_groups = (n_candidates + carrot::CARROT_MAX_TX_INPUTS - 1) / carrot::CARROT_MAX_TX_INPUTS;
+-        std::vector<std::vector<crypto::key_image>> groups(n_groups);
+-        std::vector<boost::multiprecision::int128_t> surplus(n_groups, 0);
++        const rct::xmr_amount input_fee = fee_for(2) - fee_for(1);
++        std::vector<crypto::key_image> rest;
++        rest.reserve(by_amount.size());
+         for (const auto &coin : by_amount)
++            if (coin.first > input_fee)
++                rest.push_back(coin.second);
++        const size_t n_dust = by_amount.size() - rest.size();
++
++        size_t n_dropped = 0;
++        bool feasible = false;
++        while (!rest.empty())
+         {
+-            const bool pays_for_itself = coin.first > input_fee;
+-            size_t best = n_groups;
+-            for (size_t g = 0; g < n_groups; ++g)
+-            {
+-                if (groups[g].size() >= carrot::CARROT_MAX_TX_INPUTS)
+-                    continue;
+-                if (best == n_groups || (pays_for_itself ? surplus[g] < surplus[best] : surplus[g] > surplus[best]))
+-                    best = g;
+-            }
+-            CHECK_AND_ASSERT_THROW_MES(best < n_groups, __func__ << ": no room left in any group");
+-            groups[best].push_back(coin.second);
+-            surplus[best] += boost::multiprecision::int128_t(coin.first) - input_fee;
+-        }
+-
+-        input_key_images.clear();
+-        for (const auto &group : groups)
+-        {
+-            // none is empty: there are more coins than n_groups - 1 full groups can hold
+-            group_sizes.push_back(group.size());
+-            input_key_images.insert(input_key_images.end(), group.begin(), group.end());
++            feasible = arrange(rest, ordered, group_sizes);
++            if (feasible || rest.size() <= max_inputs)
++                break;
++            const size_t keep = (div_ceil<size_t>(rest.size(), max_inputs) - 1) * max_inputs;
++            n_dropped += rest.size() - keep;
++            rest.resize(keep);
+         }
+-
+-        // Never do worse than cutting in the order received: if a group cannot pay its fee and every
+-        // transaction of that plain cut can, take the plain cut.
+-        const auto all_pay = [&](const std::vector<crypto::key_image> &kis, const std::vector<std::size_t> &sizes) {
+-            size_t k = 0;
+-            for (const std::size_t size : sizes)
+-            {
+-                boost::multiprecision::int128_t sum = 0;
+-                for (size_t i = 0; i < size; ++i, ++k)
+-                    sum += amount_of(kis.at(k));
+-                if (sum <= fee_for(size))
+-                    return false;
+-            }
+-            return true;
+-        };
+-        std::vector<std::size_t> plain_sizes(n_groups, carrot::CARROT_MAX_TX_INPUTS);
+-        plain_sizes.back() = n_candidates - (n_groups - 1) * carrot::CARROT_MAX_TX_INPUTS;
+-        if (!all_pay(input_key_images, group_sizes) && all_pay(received_order, plain_sizes))
++        if (!feasible)
+         {
+-            input_key_images = received_order;
+-            group_sizes = plain_sizes;
++            MWARNING(__func__ << ": no transaction of the " << input_key_images.size() << " coins can pay its fee");
++            throw carrot::sweep_fee_error("coins too small to pay their fee");
+         }
++        MWARNING(__func__ << ": sweeping " << rest.size() << " of " << input_key_images.size()
++            << " coins; left out " << n_dust << " that are worth less than the fee of their input and "
++            << n_dropped << " more that would have needed a transaction of their own");
+     }
++    input_key_images = std::move(ordered);
+ 
+     return make_carrot_transaction_proposals_wallet2_sweep(
+         w,
+--- a/salvium/src/wallet/api/wallet.cpp
++++ b/salvium/src/wallet/api/wallet.cpp
+@@ -40,6 +40,8 @@
+ #include "subaddress_account.h"
+ #include "common_defines.h"
+ #include "common/util.h"
++#include "carrot_impl/tx_proposal_utils.h"
++#include <boost/numeric/conversion/cast.hpp>
+ 
+ #include "mnemonics/electrum-words.h"
+ #include "mnemonics/english.h"
+@@ -2486,8 +2488,17 @@
+             setStatusError(string(tr("unknown transfer error: ")) + e.what());
+         } catch (const tools::error::wallet_internal_error& e) {
+             setStatusError(string(tr("internal error: ")) + e.what());
++        } catch (const carrot::sweep_fee_error& e) {
++            setStatusError(e.what());
++        } catch (const boost::numeric::bad_numeric_cast&) {
++            setStatusError(tr("the coins are too small to pay the fee, or an amount is out of range"));
+         } catch (const std::exception& e) {
+-            setStatusError(string(tr("unexpected error: ")) + e.what());
++            if (std::string(e.what()).find("does not balance") != std::string::npos)
++                setStatusError(preferred_inputs.empty()
++                    ? tr("the transaction could not be balanced: the amount and the fee may be more than the available funds")
++                    : tr("the selected coins cannot pay the amount and the fee"));
++            else
++                setStatusError(string(tr("unexpected error: ")) + e.what());
+         } catch (...) {
+             setStatusError(tr("unknown error"));
+         }

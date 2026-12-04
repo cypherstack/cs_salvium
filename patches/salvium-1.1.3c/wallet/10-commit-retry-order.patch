@@ -1,0 +1,36 @@
+Subject: [PATCH] wallet API: after a failed commit, try the failed transaction last
+
+When a transaction of a multi-transaction send fails, it stays in the object. It may have been relayed before the
+failure, in which case the daemon rejects it on the next try. It is moved behind the others, so that a retry sends the
+remaining transactions first (not for cold-signed transactions, whose device data is kept in the same order).
+
+Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory, in name order.
+---
+--- a/salvium/src/wallet/api/pending_transaction.cpp
++++ b/salvium/src/wallet/api/pending_transaction.cpp
+@@ -36,6 +36,7 @@
+ #include "cryptonote_basic/cryptonote_basic_impl.h"
+ #include "common/base58.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <vector>
+ #include <sstream>
+@@ -160,7 +161,16 @@
+         while (!m_pending_tx.empty()) {
+             auto & ptx = m_pending_tx.back();
+             const std::string txid = epee::string_tools::pod_to_hex(cryptonote::get_transaction_hash(ptx.tx));
+-            m_wallet.m_wallet->commit_tx(ptx);
++            try {
++                m_wallet.m_wallet->commit_tx(ptx);
++            } catch (...) {
++                // The failed one may have reached the network anyway.  Try it last on a retry, so that the
++                // ones behind it are not held up by a rejection of the one that is already out.
++                // (not when cold-signed: the device data is kept in the same order as the transactions)
++                if (!tx_cold_signed)
++                    std::rotate(m_pending_tx.begin(), m_pending_tx.end() - 1, m_pending_tx.end());
++                throw;
++            }
+             // if no exception, remove element from vector
+             m_pending_tx.pop_back();
+             sent_txids.push_back(txid);

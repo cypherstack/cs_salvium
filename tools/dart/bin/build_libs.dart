@@ -20,19 +20,15 @@ void main(List<String> args) async {
     throw ArgumentError(args.first);
   }
 
+  // Always run: prepares monero_c if needed (or again, when the patches changed) and, when it is
+  // prepared already, checks that the patched files are still the tested ones.
+  await runAsync("dart", [
+    "$envToolsDir"
+        "${Platform.pathSeparator}dart"
+        "${Platform.pathSeparator}bin"
+        "${Platform.pathSeparator}prepare_monero_c.dart",
+  ]);
   final moneroCDir = Directory(envMoneroCDir);
-  if (!moneroCDir.existsSync()) {
-    l("Did not find salvium_c. Calling prepare_monero_c.dart...");
-    await runAsync(
-      "dart",
-      [
-        "$envToolsDir"
-            "${Platform.pathSeparator}dart"
-            "${Platform.pathSeparator}bin"
-            "${Platform.pathSeparator}prepare_monero_c.dart",
-      ],
-    );
-  }
 
   final thisDir = Directory.current;
   Directory.current = moneroCDir;
@@ -42,9 +38,40 @@ void main(List<String> args) async {
   final bt = _getBinType(platform);
 
   for (final triple in triples) {
+    // build_single.sh reuses a dependency directory that exists, whoever built it and with whatever
+    // sources. Only one that this tool finished itself (marked below) is accepted.
+    final depends = Directory(
+      "$envMoneroCDir${Platform.pathSeparator}contrib"
+      "${Platform.pathSeparator}depends${Platform.pathSeparator}$triple",
+    );
+    final dependsMark = File(
+      "${depends.path}${Platform.pathSeparator}.cs_salvium_built",
+    );
+    if (depends.existsSync() && !dependsMark.existsSync()) {
+      l(
+        "${depends.path} was not built by this tool (or its build did not finish). "
+        "Delete it and run again.",
+      );
+      exit(1);
+    }
     for (final coin in coins) {
-      await runAsync("./build_single.sh", [coin, triple, "-j$nProc"]);
-      final path = "$envMoneroCDir"
+      await runAsync(
+        "./build_single.sh",
+        [coin, triple, "-j$nProc"],
+        // dependencies are built from their pinned source archives, never downloaded prebuilt
+        environment: {
+          "DEPENDS_UNTRUSTED_FAST_BUILDS": "",
+          // libsodium comes from the dependency build for the same triple (iOS and macOS only)
+          // (never a value from the caller's environment)
+          "EXTRA_CMAKE_FLAGS": (platform == "ios" || platform == "macos")
+              ? "-DSODIUM_LIBRARY=$envMoneroCDir/contrib/depends/$triple/lib/libsodium.a "
+                    "-DSODIUM_INCLUDE_PATH=$envMoneroCDir/contrib/depends/$triple/include"
+              : "",
+        },
+      );
+      dependsMark.createSync();
+      final path =
+          "$envMoneroCDir"
           "${Platform.pathSeparator}release"
           "${Platform.pathSeparator}$coin"
           "${Platform.pathSeparator}${triple}_libwallet2_api_c.$bt";
@@ -54,14 +81,16 @@ void main(List<String> args) async {
 
   Directory.current = thisDir;
 
-  final builtOutputsDirPath = "$envOutputsDir"
+  final builtOutputsDirPath =
+      "$envOutputsDir"
       "${Platform.pathSeparator}$platform";
 
   // copy to built_outputs as required
   switch (platform) {
     case "android":
       final triples = _getTriples("android");
-      final basePath = "$builtOutputsDirPath"
+      final basePath =
+          "$builtOutputsDirPath"
           "${Platform.pathSeparator}jniLibs";
 
       for (final triple in triples) {
@@ -69,21 +98,16 @@ void main(List<String> args) async {
         final dir = Directory(
           "$basePath"
           "${Platform.pathSeparator}$mapping",
-        )..createSync(
-            recursive: true,
-          );
+        )..createSync(recursive: true);
         for (final coin in coins) {
-          await runAsync(
-            "cp",
-            [
-              "$envMoneroCDir"
-                  "${Platform.pathSeparator}release"
-                  "${Platform.pathSeparator}$coin"
-                  "${Platform.pathSeparator}${triple}_libwallet2_api_c.so",
-              "${dir.path}"
-                  "${Platform.pathSeparator}lib${coin}_libwallet2_api_c.so",
-            ],
-          );
+          await runAsync("cp", [
+            "$envMoneroCDir"
+                "${Platform.pathSeparator}release"
+                "${Platform.pathSeparator}$coin"
+                "${Platform.pathSeparator}${triple}_libwallet2_api_c.so",
+            "${dir.path}"
+                "${Platform.pathSeparator}lib${coin}_libwallet2_api_c.so",
+          ]);
         }
       }
 
@@ -96,13 +120,12 @@ void main(List<String> args) async {
       final dir = Directory(
         "$builtOutputsDirPath"
         "${Platform.pathSeparator}Frameworks",
-      )..createSync(
-          recursive: true,
-        );
+      )..createSync(recursive: true);
 
       // assume only 2 triples, one of which is simulator
       for (final triple in triples) {
-        final salDylib = "$envMoneroCDir"
+        final salDylib =
+            "$envMoneroCDir"
             "${Platform.pathSeparator}release"
             "${Platform.pathSeparator}salvium"
             "${Platform.pathSeparator}${triple}_libwallet2_api_c.dylib";
@@ -138,18 +161,18 @@ void main(List<String> args) async {
       final dir = Directory(
         "$builtOutputsDirPath"
         "${Platform.pathSeparator}Frameworks",
-      )..createSync(
-          recursive: true,
-        );
+      )..createSync(recursive: true);
 
       final String salDylib;
       if (platform == "ios") {
-        salDylib = "$envMoneroCDir"
+        salDylib =
+            "$envMoneroCDir"
             "${Platform.pathSeparator}release"
             "${Platform.pathSeparator}salvium"
             "${Platform.pathSeparator}aarch64-apple-ios_libwallet2_api_c.dylib";
       } else {
-        salDylib = "$envMoneroCDir"
+        salDylib =
+            "$envMoneroCDir"
             "${Platform.pathSeparator}release"
             "${Platform.pathSeparator}salvium"
             "${Platform.pathSeparator}aarch64-apple-darwin_libwallet2_api_c.dylib";
@@ -164,41 +187,29 @@ void main(List<String> args) async {
       break;
 
     case "linux":
-      final dir = Directory(builtOutputsDirPath)
-        ..createSync(
-          recursive: true,
-        );
+      final dir = Directory(builtOutputsDirPath)..createSync(recursive: true);
       for (final coin in coins) {
-        await runAsync(
-          "cp",
-          [
-            "$envMoneroCDir"
-                "${Platform.pathSeparator}release"
-                "${Platform.pathSeparator}$coin"
-                "${Platform.pathSeparator}x86_64-linux-gnu_libwallet2_api_c.so",
-            "${dir.path}"
-                "${Platform.pathSeparator}${coin}_libwallet2_api_c.so",
-          ],
-        );
+        await runAsync("cp", [
+          "$envMoneroCDir"
+              "${Platform.pathSeparator}release"
+              "${Platform.pathSeparator}$coin"
+              "${Platform.pathSeparator}x86_64-linux-gnu_libwallet2_api_c.so",
+          "${dir.path}"
+              "${Platform.pathSeparator}${coin}_libwallet2_api_c.so",
+        ]);
       }
       break;
 
     case "windows":
-      final dir = Directory(builtOutputsDirPath)
-        ..createSync(
-          recursive: true,
-        );
-      await runAsync(
-        "cp",
-        [
-          "$envMoneroCDir"
-              "${Platform.pathSeparator}release"
-              "${Platform.pathSeparator}salvium"
-              "${Platform.pathSeparator}x86_64-w64-mingw32_libwallet2_api_c.dll",
-          "${dir.path}"
-              "${Platform.pathSeparator}salvium_libwallet2_api_c.dll",
-        ],
-      );
+      final dir = Directory(builtOutputsDirPath)..createSync(recursive: true);
+      await runAsync("cp", [
+        "$envMoneroCDir"
+            "${Platform.pathSeparator}release"
+            "${Platform.pathSeparator}salvium"
+            "${Platform.pathSeparator}x86_64-w64-mingw32_libwallet2_api_c.dll",
+        "${dir.path}"
+            "${Platform.pathSeparator}salvium_libwallet2_api_c.dll",
+      ]);
 
     default:
       throw Exception("Not sure how you got this far tbh");
