@@ -1,0 +1,308 @@
+Subject: [PATCH] wallet API: guards for partial commits, staking inputs, destinations and C list arguments
+
+A partly committed multi-transaction send names the transactions that were sent; commit resets the status; staking
+with selected coins is refused instead of spending other coins; a send to several destinations without any
+destination or with amount 0 is refused. The list and amount arguments of the C functions are checked, so that wrong
+input gives an error status instead of an exception across extern "C".
+
+Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory, in name order.
+---
+--- a/salvium/src/wallet/api/pending_transaction.cpp
++++ b/salvium/src/wallet/api/pending_transaction.cpp
+@@ -101,6 +101,17 @@
+ 
+     LOG_PRINT_L3("m_pending_tx size: " << m_pending_tx.size());
+ 
++    // An error left by an earlier call must not be reported for this one (and a successful commit
++    // must return true).  An object that holds nothing to send keeps the error it was created with.
++    if (!m_pending_tx.empty()) {
++        m_status = Status_Ok;
++        m_errorString.clear();
++    }
++
++    // transactions that went out before a later one failed
++    std::vector<std::string> sent_txids;
++    size_t total_txs = 0;
++
+     try {
+       // Save tx to file
+       if (!filename.empty()) {
+@@ -145,11 +156,14 @@
+           }
+         }
+ 
++        total_txs = m_pending_tx.size();
+         while (!m_pending_tx.empty()) {
+             auto & ptx = m_pending_tx.back();
++            const std::string txid = epee::string_tools::pod_to_hex(cryptonote::get_transaction_hash(ptx.tx));
+             m_wallet.m_wallet->commit_tx(ptx);
+             // if no exception, remove element from vector
+             m_pending_tx.pop_back();
++            sent_txids.push_back(txid);
+         } // TODO: extract method;
+       }
+     } catch (const tools::error::daemon_busy&) {
+@@ -176,6 +190,18 @@
+         m_status = Status_Error;
+     }
+ 
++    // Some of the transactions are out, a later one failed: say which, so that they are not sent again.
++    // They are committed in the wallet (their coins are spent); the ones left stay in this object.
++    if (m_status != Status_Ok && !sent_txids.empty()) {
++        std::ostringstream sent;
++        // the one that failed may have been relayed before the failure, so this is a lower bound
++        sent << "at least " << sent_txids.size() << " of " << total_txs << " transactions were sent: ";
++        for (size_t i = 0; i < sent_txids.size(); ++i)
++            sent << (i ? ", " : "") << sent_txids[i];
++        m_errorString = sent.str() + ". " + m_errorString;
++        LOG_ERROR(m_errorString);
++    }
++
+     m_wallet.startRefresh();
+     return m_status == Status_Ok;
+ }
+--- a/salvium_libwallet2_api_c/src/main/cpp/wallet2_api_c.cpp
++++ b/salvium_libwallet2_api_c/src/main/cpp/wallet2_api_c.cpp
+@@ -12,6 +12,96 @@
+ {
+ #endif
+ 
++// Argument handling for the transaction functions: a NULL string is an empty string, an empty separator
++// means "no separator" (one element), and a list with an empty element (a trailing separator, ",,") or an
++// amount that is not a plain decimal number below 2^64 is an error, which is returned as an error status
++// (nothing may be thrown across the C interface).
++extern "C++" {
++namespace {
++inline std::string cstr(const char *s) { return s ? std::string(s) : std::string(); }
++
++class ArgErrorPendingTransaction : public Monero::PendingTransaction
++{
++public:
++    explicit ArgErrorPendingTransaction(std::string error) : m_error(std::move(error)) {}
++    ~ArgErrorPendingTransaction() override {}
++    int status() const override { return Status_Error; }
++    std::string errorString() const override { return m_error; }
++    bool commit(const std::string & = "", bool = false) override { return false; }
++    std::string commitUR(int = 130) override { return std::string(); }
++    uint64_t amount() const override { return 0; }
++    uint64_t dust() const override { return 0; }
++    uint64_t fee() const override { return 0; }
++    std::vector<std::string> txid() const override { return {}; }
++    uint64_t txCount() const override { return 0; }
++    std::vector<uint32_t> subaddrAccount() const override { return {}; }
++    std::vector<std::set<uint32_t>> subaddrIndices() const override { return {}; }
++    std::string multisigSignData() override { return std::string(); }
++    void signMultisigTx() override {}
++    std::vector<std::string> signersKeys() const override { return {}; }
++    std::vector<std::string> hex() const override { return {}; }
++    std::vector<std::string> txKey() const override { return {}; }
++private:
++    std::string m_error;
++};
++
++void *arg_error(const char *message)
++{
++    Monero::PendingTransaction *p = new ArgErrorPendingTransaction(message);
++    return p;
++}
++
++// "" is the empty list; false if an element is empty
++bool parse_string_list(const std::string &str, const std::string &sep, std::vector<std::string> &out)
++{
++    out.clear();
++    if (str.empty())
++        return true;
++    if (sep.empty())
++    {
++        out.push_back(str);
++        return true;
++    }
++    size_t pos = 0;
++    for (;;)
++    {
++        const size_t end = str.find(sep, pos);
++        out.push_back(str.substr(pos, end == std::string::npos ? std::string::npos : end - pos));
++        if (end == std::string::npos)
++            break;
++        pos = end + sep.size();
++    }
++    for (const std::string &t : out)
++        if (t.empty())
++            return false;
++    return true;
++}
++
++bool parse_amount_list(const std::string &str, const std::string &sep, std::vector<uint64_t> &out)
++{
++    std::vector<std::string> tokens;
++    out.clear();
++    if (!parse_string_list(str, sep, tokens))
++        return false;
++    for (const std::string &t : tokens)
++    {
++        uint64_t v = 0;
++        for (const char c : t)
++        {
++            if (c < '0' || c > '9')
++                return false;
++            const uint64_t d = uint64_t(c - '0');
++            if (v > (UINT64_MAX - d) / 10)
++                return false;
++            v = v * 10 + d;
++        }
++        out.push_back(v);
++    }
++    return true;
++}
++} // namespace
++} // extern "C++"
++
+ 
+ // The code in here consists of simple wrappers, that convert
+ // more advanced c++ types (and function names) into simple C-compatible
+@@ -1786,17 +1876,25 @@
+                                                 const char* preferredInputs, const char* preferredInputs_separator) {
+     DEBUG_START()
+     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
+-    std::vector<std::string> dst_addr = splitStringVector(std::string(dst_addr_list), std::string(dst_addr_list_separator));
++    std::vector<std::string> dst_addr;
++    if (!parse_string_list(cstr(dst_addr_list), cstr(dst_addr_list_separator), dst_addr))
++        return arg_error("invalid destination address list (empty element)");
+ 
+     Monero::optional<std::vector<uint64_t>> optAmount;
+     if (!amount_sweep_all) {
+-        optAmount = splitStringUint(std::string(amount_list), std::string(amount_list_separator));;
++        std::vector<uint64_t> amounts;
++        if (!parse_amount_list(cstr(amount_list), cstr(amount_list_separator), amounts))
++            return arg_error("invalid amount list");
++        optAmount = amounts;
+     }
+     std::set<uint32_t> subaddr_indices = {};
+-    std::set<std::string> preferred_inputs = splitString(std::string(preferredInputs), std::string(preferredInputs_separator));
++    std::vector<std::string> preferred_list;
++    if (!parse_string_list(cstr(preferredInputs), cstr(preferredInputs_separator), preferred_list))
++        return arg_error("invalid coin selection (empty element)");
++    std::set<std::string> preferred_inputs(preferred_list.begin(), preferred_list.end());
+ 
+     return wallet->createTransactionMultDest(Monero::TRANSFER,
+-                                             dst_addr, std::string(payment_id),
++                                             dst_addr, cstr(payment_id),
+                                              optAmount, mixin_count,
+                                              "SAL1", false /* is_return */,
+                                              PendingTransaction_Priority_fromInt(pendingTransactionPriority),
+@@ -1815,7 +1913,19 @@
+     DEBUG_START()
+     Monero::Wallet *wallet = reinterpret_cast<Monero::Wallet*>(wallet_ptr);
+     std::set<uint32_t> subaddr_indices = {};
+-    std::set<std::string> preferred_inputs = splitString(std::string(preferredInputs), std::string(separator));
++    std::vector<std::string> preferred_list;
++    if (!parse_string_list(cstr(preferredInputs), cstr(separator), preferred_list))
++        return arg_error("invalid coin selection (empty element)");
++    std::set<std::string> preferred_inputs(preferred_list.begin(), preferred_list.end());
++    if (!preferred_inputs.empty()) {
++        // A stake cannot be limited to selected coins.  Do not quietly use others: the transaction
++        // function reports the selection as an error (it checks this before anything else).
++        return wallet->createTransactionMultDest(Monero::STAKE, {}, cstr(payment_id),
++                                                 Monero::optional<std::vector<uint64_t>>(), mixin_count,
++                                                 "SAL1", false /* is_return */,
++                                                 PendingTransaction_Priority_fromInt(pendingTransactionPriority),
++                                                 subaddr_account, subaddr_indices, preferred_inputs);
++    }
+     return wallet->createStakeTransaction(amount, mixin_count,
+                                           PendingTransaction_Priority_fromInt(pendingTransactionPriority),
+                                           subaddr_account, subaddr_indices);
+@@ -1834,8 +1944,11 @@
+         optAmount = amount;
+     }
+     std::set<uint32_t> subaddr_indices = {};
+-    std::set<std::string> preferred_inputs = splitString(std::string(preferredInputs), std::string(separator));
+-    return wallet->createTransaction(std::string(dst_addr), std::string(payment_id),
++    std::vector<std::string> preferred_list;
++    if (!parse_string_list(cstr(preferredInputs), cstr(separator), preferred_list))
++        return arg_error("invalid coin selection (empty element)");
++    std::set<std::string> preferred_inputs(preferred_list.begin(), preferred_list.end());
++    return wallet->createTransaction(cstr(dst_addr), cstr(payment_id),
+                                      optAmount, mixin_count,
+                                      "SAL1", false /* is_return */,
+                                      PendingTransaction_Priority_fromInt(pendingTransactionPriority),
+--- a/salvium_libwallet2_api_c/src/main/cpp/helpers.cpp
++++ b/salvium_libwallet2_api_c/src/main/cpp/helpers.cpp
+@@ -234,6 +234,7 @@
+ std::set<std::string> splitString(const std::string& str, const std::string& delim) {
+     std::set<std::string> tokens;
+     if (str.empty()) return tokens;
++    if (delim.empty()) { tokens.insert(str); return tokens; }  // no separator: one element (find("") would never end)
+     size_t pos = 0;
+     std::string token;
+     std::string content = str;  // Copy of str so we can safely erase content
+@@ -249,6 +250,7 @@
+ std::vector<std::string> splitStringVector(const std::string& str, const std::string& delim) {
+     std::vector<std::string> tokens;
+     if (str.empty()) return tokens;
++    if (delim.empty()) { tokens.push_back(str); return tokens; }  // no separator: one element
+     size_t pos = 0;
+     std::string content = str;  // Copy of str so we can safely erase content
+     while ((pos = content.find(delim)) != std::string::npos) {
+@@ -262,6 +264,7 @@
+ std::vector<uint64_t> splitStringUint(const std::string& str, const std::string& delim) {
+     std::vector<uint64_t> tokens;
+     if (str.empty()) return tokens;
++    if (delim.empty()) { tokens.push_back(std::stoull(str)); return tokens; }  // no separator: one element
+     size_t pos = 0;
+     std::string token;
+     std::string content = str;  // Copy of str so we can safely erase content
+--- a/salvium/src/wallet/api/wallet.cpp
++++ b/salvium/src/wallet/api/wallet.cpp
+@@ -46,6 +46,7 @@
+ #include "mnemonics/electrum-words.h"
+ #include "mnemonics/english.h"
+ #include <boost/format.hpp>
++#include <algorithm>
+ #include <sstream>
+ #include <unordered_map>
+ 
+@@ -2060,8 +2061,20 @@
+ PendingTransaction *WalletImpl::createStakeTransaction(uint64_t amount, uint32_t mixin_count, PendingTransaction::Priority priority, uint32_t subaddr_account, std::set<uint32_t> subaddr_indices)
+ {
+   // Need to populate {dst_entr, payment_id, asset_type, is_return}
+-  const bool is_carrot = m_wallet->get_current_hard_fork() >= HF_VERSION_CARROT;
+-  const string dst_addr = m_wallet->get_subaddress_as_str({{subaddr_account, 0}, is_carrot ? carrot::AddressDeriveType::Carrot : carrot::AddressDeriveType::PreCarrot});//MY LOCAL (SUB)ADDRESS
++  // An amount of zero is no stake ("everything" is not meant), and nothing may be thrown from here
++  // (it needs the daemon for the hard fork): both are returned as an error status.
++  string dst_addr;
++  try {
++    THROW_WALLET_EXCEPTION_IF(amount == 0, tools::error::wallet_internal_error, tr("the amount to stake must not be zero"));
++    const bool is_carrot = m_wallet->get_current_hard_fork() >= HF_VERSION_CARROT;
++    dst_addr = m_wallet->get_subaddress_as_str({{subaddr_account, 0}, is_carrot ? carrot::AddressDeriveType::Carrot : carrot::AddressDeriveType::PreCarrot});//MY LOCAL (SUB)ADDRESS
++  } catch (const std::exception &e) {
++    clearStatus();
++    PendingTransactionImpl * transaction = new PendingTransactionImpl(*this);
++    setStatusError(amount == 0 ? string(tr("the amount to stake must not be zero")) : string(tr("cannot create the stake transaction: ")) + e.what());
++    statusWithErrorString(transaction->m_status, transaction->m_errorString);
++    return transaction;
++  }
+   const string payment_id = "";
+   const string asset_type = "SAL1";
+   const bool is_return = false;
+@@ -2230,6 +2243,21 @@
+         if (checkBackgroundSync("cannot create transactions"))
+             break;
+ 
++        // staking cannot be limited to selected coins; do not quietly use others
++        if (tx_type == Monero::transaction_type::STAKE && !preferred_inputs.empty()) {
++            setStatusError(tr("staking with selected coins is not supported; clear the coin selection"));
++            break;
++        }
++        if (dst_addr.empty()) {
++            setStatusError(tr("no destination address"));
++            break;
++        }
++        // an amount of zero is not "everything": sending all takes no amounts (amount_sweep_all)
++        if (amount && std::find((*amount).begin(), (*amount).end(), uint64_t(0)) != (*amount).end()) {
++            setStatusError(tr("the amount to send must not be zero"));
++            break;
++        }
++
+         std::vector<uint8_t> extra;
+         std::string extra_nonce;
+         vector<cryptonote::tx_destination_entry> dsts;

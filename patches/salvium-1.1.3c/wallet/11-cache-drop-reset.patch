@@ -1,0 +1,45 @@
+Subject: [PATCH] wallet2: a dropped cache leaves nothing of a partial read behind
+
+When a wallet cache cannot be read and is dropped, fields that the partial read had filled (notes, attributes, account
+tags, cold key images, device transactions, has_ever_refreshed_from_node, ...) are reset before the new cache is
+written. They are not in the keys file; the copy of the unreadable cache keeps them.
+
+Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory, in name order.
+---
+--- a/salvium/src/wallet/wallet2.cpp
++++ b/salvium/src/wallet/wallet2.cpp
+@@ -7275,6 +7275,18 @@
+   {
+     // set when the decrypted cache has the magic of the current format but could not be read
+     bool current_format_unreadable = false;
++    // A cache that is dropped may have been read in part: what it put in these fields must not go into the
++    // new cache.
++    const auto forget_partial_read = [this]() {
++      m_tx_notes.clear();
++      m_attributes.clear();
++      m_account_tags = {};
++      m_cold_key_images.clear();
++      m_tx_device.clear();
++      m_ring_history_saved = false;
++      m_last_block_reward = 0;
++      m_has_ever_refreshed_from_node = false;
++    };
+     try
+     {
+       wallet2::cache_file_data cache_file_data;
+@@ -7431,6 +7443,7 @@
+       if (use_fs)
+         keep_copy();
+       clear();
++      forget_partial_read();
+       m_account_public_address = m_account.get_keys().m_account_address;
+       m_force_rescan = true;
+     }
+@@ -7440,6 +7453,7 @@
+       if (use_fs)
+         keep_copy();
+       clear();
++      forget_partial_read();
+       m_account_public_address = m_account.get_keys().m_account_address;
+       m_force_rescan = true;
+     }

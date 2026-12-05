@@ -1,0 +1,105 @@
+name: salvium-libs
+
+# Builds the Salvium wallet library with this repository's own tools (tools/dart/bin), from Salvium
+# v1.1.3c and the patches in patches/salvium-1.1.3c.  prepare_monero_c.dart stops unless the sources are
+# the tested ones (tools/verify_salvium_sources.sh).
+#
+# Runs on pull requests that touch the Salvium patches or the tools that prepare and build them, and by
+# hand.  Only the Apple libraries (they need macOS) are built here; the Linux, Windows and Android libraries
+# are not built by this workflow.
+
+on:
+  pull_request:
+    paths:
+      - "patches/**"
+      - "tools/dart/**"
+      - "tools/verify_salvium_sources.sh"
+      - ".github/workflows/salvium-libs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: salvium-libs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  apple:
+    name: ${{ matrix.platform }}
+    runs-on: macos-15
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ios, macos]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      # the Xcode that monero_c's own CI uses for Apple builds
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcodebuild -version
+
+      - name: Install build tools
+        run: |
+          brew uninstall --ignore-dependencies cmake || true
+          brew install cmake ccache autoconf automake libtool pkg-config
+
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1
+        with:
+          sdk: "3.9.4"
+
+      - name: Prepare and verify the sources
+        run: dart tools/dart/bin/prepare_monero_c.dart
+
+      # Dependencies are built from their pinned source archives (build_libs.dart clears
+      # DEPENDS_UNTRUSTED_FAST_BUILDS) and the wallet's CMake step gets the path of libsodium there too.
+      - name: Build
+        run: dart tools/dart/bin/build_libs.dart ${{ matrix.platform }}
+
+      # Fails unless every library has the 315 exported SALVIUM_ names and a marker string of patches 01, 06, 07
+      # and 08 (a build from sources without the wallet patches has none of them).
+      - name: Report and check
+        env:
+          RUNNER_LABEL: macos-15 (${{ runner.name }})
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          out="built_outputs/${{ matrix.platform }}"
+          libs=()
+          while IFS= read -r f; do libs+=("$f"); done < <(find "$out" -type f \( -name '*.dylib' -o -name 'SalviumWallet' \) | sort)
+          [ "${#libs[@]}" -gt 0 ] || { echo "no library was built" >&2; exit 1; }
+          fail=0
+          {
+            echo "commit $(git rev-parse HEAD)${PR_HEAD_SHA:+ (merge of pull request head $PR_HEAD_SHA)} | runner $RUNNER_LABEL | $(xcodebuild -version | tr '\n' ' ')"
+            for f in "${libs[@]}"; do
+              exports=$(nm -gU "$f" 2>/dev/null | grep -c ' _SALVIUM_' || true)
+              text=$(strings -a "$f")
+              m01=$(grep -c 'layout used before 1.1.2' <<<"$text" || true)
+              m06=$(grep -c 'refusing to store over it' <<<"$text" || true)
+              m07=$(grep -c 'coins too small to pay their fee' <<<"$text" || true)
+              m08=$(grep -c 'transactions were sent: ' <<<"$text" || true)
+              echo "$(shasum -a 256 "$f" | cut -d' ' -f1)  $f"
+              echo "    $(file -b "$f" | cut -c1-60) | exported SALVIUM_ names $exports | markers of patches 01 $m01, 06 $m06, 07 $m07, 08 $m08"
+              if [ "$exports" -ne 315 ] || [ "$m01" -lt 1 ] || [ "$m06" -lt 1 ] || [ "$m07" -lt 1 ] || [ "$m08" -lt 1 ]; then
+                echo "    ^ NOT as expected (315 exports and every marker at least once)"; fail=1
+              fi
+            done
+          } > "$out/build-info.txt"
+          cat "$out/build-info.txt"
+          [ "$fail" = 0 ] || exit 1
+
+      # one archive: the artifact upload would turn the symbolic links of a macOS framework into copies
+      - name: Pack
+        run: tar -C built_outputs -czf salvium-${{ matrix.platform }}.tar.gz ${{ matrix.platform }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: salvium-${{ matrix.platform }}
+          path: salvium-${{ matrix.platform }}.tar.gz
+          retention-days: 14
+          if-no-files-found: error

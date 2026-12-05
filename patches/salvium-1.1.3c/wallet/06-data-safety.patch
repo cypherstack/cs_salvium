@@ -1,0 +1,297 @@
+Subject: [PATCH] wallet2: keep a copy of an unreadable cache, atomically, with a bound
+
+When a cache cannot be read, a copy is written (temporary file, fsync, rename; retries for antivirus programs) before
+anything may overwrite it. The oldest copy and the three newest are kept. A copy that cannot be made makes the open
+fail instead of losing the cache. Empty number lists return an empty string, and a cache with a known header is not
+fed to the fallback readers.
+
+Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory, in name order.
+---
+--- a/salvium/src/wallet/wallet2.cpp
++++ b/salvium/src/wallet/wallet2.cpp
+@@ -30,6 +30,16 @@
+ // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
+ 
+ #include <algorithm>
++#include <fstream>
++#include <boost/filesystem/directory.hpp>
++#include <boost/filesystem/operations.hpp>
++#include <boost/filesystem/fstream.hpp>
++#include <chrono>
++#include <thread>
++#ifndef _WIN32
++#include <fcntl.h>
++#include <unistd.h>
++#endif
+ #include <numeric>
+ #include <tuple>
+ #include <queue>
+@@ -7064,13 +7074,193 @@
+ {
+   // stays set if this function is left by an exception: such an object must never be stored
+   m_cache_load_incomplete = true;
+-  // a copy that replaces no earlier one; copy_file throws, and so fails the open, if it cannot be made
++  // A copy of the cache that is about to be dropped.  It replaces no earlier copy, and the copies are
++  // bounded: none is made while one with the same size and content exists, and when a new one was made
++  // only the oldest one and the 3 newest are kept.  A copy is written under a temporary name (unique for
++  // each attempt) and then renamed, so a failed copy leaves no partial file.  The live cache and the keys
++  // file are never touched.  If no copy can be made at all (also when the file name is too long for it),
++  // this throws and so fails the open: a cache is never dropped without a copy.  A copy that cannot be
++  // RENAMED (an anti-virus scanner can hold the new file for a while on Windows) is kept under its
++  // temporary name and only logged; such a file is never removed or overwritten, and the next call
++  // renames it to a numbered copy as soon as that works.
+   const auto keep_copy = [this]() {
+-    const std::string base = m_wallet_file + ".unreadable-" + std::to_string(time(nullptr));
+-    std::string name = base;
+-    for (int n = 2; boost::filesystem::exists(name); ++n)
+-      name = base + "-" + std::to_string(n);
+-    tools::copy_file(m_wallet_file, name);
++    namespace fs = boost::filesystem;
++    static const size_t max_newest_copies = 3;
++    static const size_t max_name_bytes = 255;
++    const fs::path live(m_wallet_file);
++    const fs::path dir = live.has_parent_path() ? live.parent_path() : fs::path(".");
++    const std::string prefix = live.filename().string() + ".unreadable-";
++    const std::string tmp_prefix = prefix + "tmp";
++    boost::system::error_code ec;
++
++    const auto digits = [](const std::string &s) {
++      return !s.empty() && s.size() <= 18 && std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
++    };
++    // a name for a new numbered copy: <file>.unreadable-<seconds>[-<n>], not there yet
++    uint64_t last_secs = 0, last_n = 0;
++    const auto free_name = [&]() {
++      const uint64_t secs = time(nullptr);
++      uint64_t n = 1;
++      std::string name = prefix + std::to_string(secs);
++      while (fs::exists(dir / name, ec) && !ec)
++        name = prefix + std::to_string(secs) + "-" + std::to_string(++n);
++      last_secs = secs; last_n = n;
++      return name;
++    };
++    // leftover temporary copies (a copy whose rename failed earlier): <file>.unreadable-tmp*
++    const auto leftovers = [&]() {
++      std::vector<fs::path> found;
++      for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
++      {
++        boost::system::error_code ec2;
++        const std::string name = it->path().filename().string();
++        if (name.compare(0, tmp_prefix.size(), tmp_prefix) == 0 && fs::is_regular_file(it->path(), ec2) && !ec2)
++          found.push_back(it->path());
++      }
++      std::sort(found.begin(), found.end());
++      return found;
++    };
++
++    // Give the leftovers their numbered names, if that works now (best effort, errors are ignored).
++    // (One that was written to a moment ago may be the copy another process is making right now.)
++    for (const fs::path &p : leftovers())
++    {
++      boost::system::error_code ec2;
++      const std::time_t written = fs::last_write_time(p, ec2);
++      if (ec2 || written + 5 > std::time(nullptr))
++        continue;
++      const std::string name = free_name();
++      if (name.size() > max_name_bytes)
++        break;
++      fs::rename(p, dir / name, ec2);
++    }
++
++    // the copies there are: <file>.unreadable-<seconds>[-<n>], oldest first
++    struct copy_t { uint64_t secs; uint64_t n; fs::path path; };
++    std::vector<copy_t> copies;
++    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
++    {
++      const std::string name = it->path().filename().string();
++      if (name.compare(0, prefix.size(), prefix) != 0)
++        continue;
++      const std::string tail = name.substr(prefix.size());
++      const size_t dash = tail.find('-');
++      const std::string secs = tail.substr(0, dash);
++      const std::string n = dash == std::string::npos ? std::string("1") : tail.substr(dash + 1);
++      boost::system::error_code ec2;
++      if (!digits(secs) || !digits(n) || !fs::is_regular_file(it->path(), ec2) || ec2)
++        continue;
++      // another wallet whose own name looks like a copy has a keys file next to its cache: not ours
++      // (exists() may set ec2 for a missing file, so only its result counts)
++      if (fs::exists(fs::path(it->path().string() + ".keys"), ec2))
++        continue;
++      copies.push_back({std::stoull(secs), std::stoull(n), it->path()});
++    }
++    std::sort(copies.begin(), copies.end(), [](const copy_t &a, const copy_t &b) {
++      return a.secs != b.secs ? a.secs < b.secs : a.n < b.n;
++    });
++
++    const auto same_content = [](const fs::path &a, const fs::path &b) {
++      fs::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
++      if (!fa || !fb)
++        return false;
++      std::vector<char> ba(1 << 16), bb(1 << 16);
++      for (;;)
++      {
++        fa.read(ba.data(), ba.size());
++        fb.read(bb.data(), bb.size());
++        if (fa.gcount() != fb.gcount() || !std::equal(ba.begin(), ba.begin() + fa.gcount(), bb.begin()))
++          return false;
++        if (fa.gcount() == 0)
++          return fa.eof() && fb.eof();
++      }
++    };
++
++    // a copy of this very content is there already (numbered, or a leftover temporary one): nothing to do
++    const uint64_t live_size = fs::file_size(live, ec);
++    if (!ec)
++    {
++      std::vector<fs::path> candidates;
++      for (const copy_t &c : copies)
++        candidates.push_back(c.path);
++      for (const fs::path &p : leftovers())
++        candidates.push_back(p);
++      for (const fs::path &p : candidates)
++      {
++        boost::system::error_code ec2;
++        if (fs::file_size(p, ec2) == live_size && !ec2 && same_content(live, p))
++          return;
++      }
++    }
++
++    // the names must fit (255 bytes per file name component), or no copy can be made: fail, the cache stays
++    const std::string name = free_name();
++    // the temporary name is unique for this attempt (a leftover one is never reused); it is short, so that
++    // it fits whenever the final name does
++    std::string tmp_name;
++    for (unsigned attempt = 0; attempt < 64; ++attempt)
++    {
++      char hex[16];
++      if (attempt < 16)
++        snprintf(hex, sizeof(hex), "-%04x", (unsigned)(crypto::rand<uint32_t>() & 0xffff));
++      else
++        snprintf(hex, sizeof(hex), "-%08x", (unsigned)crypto::rand<uint32_t>());
++      tmp_name = tmp_prefix + hex;
++      if (tmp_name.size() > max_name_bytes || !fs::exists(dir / tmp_name, ec))
++        break;
++    }
++    if (name.size() > max_name_bytes || tmp_name.size() > max_name_bytes)
++      THROW_WALLET_EXCEPTION(error::wallet_internal_error, "cannot keep a copy of the unreadable wallet cache: the wallet file name is too long for it");
++    const fs::path tmp = dir / tmp_name;
++    // never overwrite a leftover
++    THROW_WALLET_EXCEPTION_IF(fs::exists(tmp, ec), error::wallet_internal_error, "cannot keep a copy of the unreadable wallet cache: no free temporary name");
++
++    try
++    {
++      tools::copy_file(m_wallet_file, tmp.string());
++    }
++    catch (...)
++    {
++      fs::remove(tmp, ec);   // this attempt's own, partial file
++      throw;
++    }
++#ifndef _WIN32
++    // make the copy durable before it gets its name (best effort)
++    {
++      const int fd = ::open(tmp.c_str(), O_RDONLY);
++      if (fd >= 0) { ::fsync(fd); ::close(fd); }
++    }
++#endif
++    bool renamed = false;
++    for (int attempt = 0; attempt < 5 && !renamed; ++attempt)
++    {
++      if (attempt)
++        std::this_thread::sleep_for(std::chrono::milliseconds(100 * attempt));
++      fs::rename(tmp, dir / name, ec);
++      renamed = !ec;
++    }
++    if (!renamed)
++    {
++      // the copy exists: leave it under the temporary name, never to be removed or overwritten
++      MWARNING("could not rename the copy of the unreadable wallet cache (" << ec.message() << "), it stays as " << tmp.string());
++      return;
++    }
++#ifndef _WIN32
++    {
++      const int fd = ::open(dir.c_str(), O_RDONLY);
++      if (fd >= 0) { ::fsync(fd); ::close(fd); }
++    }
++#endif
++    copies.push_back({last_secs, last_n, dir / name});
++
++    // a new copy was made: keep the oldest one and the newest ones, drop what is in between
++    // (leftover temporary copies are no copies in this sense: they are never pruned)
++    for (size_t i = 1; copies.size() > 1 + max_newest_copies && i + max_newest_copies < copies.size(); ++i)
++    {
++      fs::remove(copies[i].path, ec);
++      if (ec)
++        MWARNING("could not remove an old copy of the unreadable wallet cache: " << copies[i].path.string() << " (" << ec.message() << ")");
++    }
+   };
+   boost::system::error_code e;
+   bool cache_missing = use_fs ? (!boost::filesystem::exists(m_wallet_file, e) || e) : cache_buf.empty();
+@@ -7081,6 +7271,8 @@
+   }
+   else
+   {
++    // set when the decrypted cache has the magic of the current format but could not be read
++    bool current_format_unreadable = false;
+     try
+     {
+       wallet2::cache_file_data cache_file_data;
+@@ -7138,6 +7330,15 @@
+ 
+           if (!loaded)
+           {
++            // A cache that starts with the magic of the current format is not one of the old boost
++            // archives.  Do not feed it to them: bytes that are not an archive can make them allocate
++            // without bound.  Drop it as unreadable (below).
++            static const std::string cache_magic = "monero wallet cache";
++            if (cache_data.compare(0, cache_magic.size(), cache_magic) == 0)
++            {
++              current_format_unreadable = true;
++              THROW_WALLET_EXCEPTION(error::wallet_internal_error, "the wallet cache has the current format but cannot be read");
++            }
+             std::stringstream iss;
+             iss << cache_data;
+             boost::archive::portable_binary_iarchive ar(iss);
+@@ -7146,6 +7347,8 @@
+         }
+         catch(...)
+         {
++          if (current_format_unreadable)
++            throw;
+           // try with previous scheme: direct from keys
+           crypto::chacha_key key;
+           generate_chacha_key_from_secret_keys(key);
+@@ -7182,6 +7385,8 @@
+       }
+       catch (...)
+       {
++        if (current_format_unreadable)
++          throw;
+         LOG_PRINT_L1("Failed to load encrypted cache, trying unencrypted");
+         try {
+           std::stringstream iss;
+--- a/salvium_libwallet2_api_c/src/main/cpp/helpers.cpp
++++ b/salvium_libwallet2_api_c/src/main/cpp/helpers.cpp
+@@ -99,6 +99,11 @@
+ }
+ 
+ const char* vectorToString(const std::vector<uint32_t>& vec, const std::string separator) {
++    // An empty vector gives an empty string that the caller can read and free.
++    if (vec.empty()) {
++        return strdup("");
++    }
++
+     // Calculate the size needed for the result string
+     size_t size = 0;
+     for (size_t i = 0; i < vec.size(); ++i) {
+@@ -134,6 +139,11 @@
+ }
+ 
+ const char* vectorToString(const std::vector<uint64_t>& vec, const std::string separator) {
++    // An empty vector gives an empty string that the caller can read and free.
++    if (vec.empty()) {
++        return strdup("");
++    }
++
+     // Calculate the size needed for the result string
+     size_t size = 0;
+     for (size_t i = 0; i < vec.size(); ++i) {

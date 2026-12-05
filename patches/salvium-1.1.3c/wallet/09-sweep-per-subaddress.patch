@@ -1,0 +1,54 @@
+Subject: [PATCH] wallet API: "send all" makes separate transactions for separate subaddresses
+
+"Send all" put coins that were received on different subaddresses into the same transaction, which links the
+subaddresses (patch 03 had replaced the per-subaddress loop of the wrapper by one call). It makes one set of
+transactions per subaddress again. Any failure still fails the whole sweep, except for a subaddress whose coins cannot
+be used (none unlocked) or are all too small to pay their own fee: those stay in the wallet, and the sweep fails only if
+nothing at all could be sent. With selected coins (preferred_inputs) there is one call, as the caller chose the coins.
+Each subaddress pays a fee of its own.
+
+Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory, in name order.
+---
+--- a/salvium/src/wallet/api/wallet.cpp
++++ b/salvium/src/wallet/api/wallet.cpp
+@@ -2375,11 +2375,38 @@
+               transaction->m_pending_tx = m_wallet->create_transactions_2(dsts, asset_type, asset_type, converted_tx_type, fake_outs_count, 0 /* unlock_time */,
+                                                                           adjusted_priority,
+                                                                           extra, subaddr_account, subaddr_indices, preferred_input_list);
+-            } else if (converted_tx_type != cryptonote::transaction_type::AUDIT) {
+-              // one call for the whole account: any failure fails the whole sweep
++            } else if (converted_tx_type != cryptonote::transaction_type::AUDIT && !preferred_input_list.empty()) {
++              // the caller chose the coins: one call, and any failure fails the whole sweep
+               transaction->m_pending_tx = m_wallet->create_transactions_all(0, converted_tx_type, asset_type, info.address, info.is_subaddress,
+                                                                             1, fake_outs_count, 0 /* unlock_time */, adjusted_priority,
+                                                                             extra, subaddr_account, subaddr_indices, preferred_input_list);
++            } else if (converted_tx_type != cryptonote::transaction_type::AUDIT) {
++              // One call per subaddress, so that no transaction links coins that were received on different
++              // subaddresses.  Any failure fails the whole sweep, except for a subaddress whose coins are all
++              // too small to pay their own fee: they stay in the wallet.  If that is true of every subaddress, the
++              // sweep fails.
++              std::vector<tools::wallet2::pending_tx> m_pending_txs;
++              std::exception_ptr nothing_usable;
++              for (const uint32_t subaddr_index : subaddr_indices) {
++                try {
++                  const auto result = m_wallet->create_transactions_all(0, converted_tx_type, asset_type, info.address, info.is_subaddress,
++                                                                        1, fake_outs_count, 0 /* unlock_time */, adjusted_priority,
++                                                                        extra, subaddr_account, std::set<uint32_t> {subaddr_index}, preferred_input_list);
++                  m_pending_txs.insert(m_pending_txs.end(), result.begin(), result.end());
++                } catch (const carrot::sweep_fee_error &) {
++                  // the coins of this subaddress cannot pay their fee: they stay
++                  if (!nothing_usable)
++                    nothing_usable = std::current_exception();
++                } catch (const std::exception &e) {
++                  if (std::string(e.what()).find("no usable transfers to sweep") == std::string::npos)
++                    throw;
++                  if (!nothing_usable)
++                    nothing_usable = std::current_exception();
++                }
++              }
++              if (m_pending_txs.empty() && nothing_usable)
++                std::rethrow_exception(nothing_usable);
++              transaction->m_pending_tx = m_pending_txs;
+             } else {
+               std::vector<tools::wallet2::pending_tx> m_pending_txs;
+               for (const auto subaddr_index : subaddr_indices) {
