@@ -12,11 +12,13 @@ network has hard forks 12 and 13 since, so a wallet with such a library cannot s
    `01` reads wallet files written before 1.1.2 (without it, every existing wallet opens empty) and keeps
    an unreadable cache from being replaced, `02` an empty list no longer crashes the app,
    `03` "send all" covers every subaddress with funds and does not report success for part of them,
-   `04` selected coins (`preferred_inputs`) are honoured, `05` payments to subaddresses beyond index 200 are seen,
+   `04` selected coins (`preferred_inputs`) are honoured, `05` payments to subaddresses beyond index 200 are seen (also
+   several of them in one block or one transaction; the rest of a batch of blocks is scanned again after a widening),
    `06` the kept copies of an unreadable cache are written once and atomically, the oldest copy and the three newest are kept, empty
    number lists no longer return garbage, and a cache with a known header is not fed to the fallback readers,
-   `07` when the coins of a "send all" cannot pay their fee together, the coins worth less than the fee of their own input
-   stay in the wallet instead of the send failing (otherwise they are swept and their input fee is paid by the larger coins),
+   `07` a "send all" spends its coins in groups of 64, one transaction per group, and each transaction pays its own fee: the
+   coins are exchanged between the groups until every group can pay, and a group that cannot pay stays in the wallet instead
+   of the send failing with an unbalanced transaction,
    `08` a partly committed multi-transaction send names the transactions that were sent, staking with selected
    coins is refused instead of spending other coins, and a send to several destinations without any
    destination or with amount 0 is refused. The list and amount arguments of the three transaction functions of the C API
@@ -66,15 +68,20 @@ roughly 7000 files and the submodules; the SHA-256 hash of file contents covers 
 
 - `PendingTransaction_commit` after `closeWallet` crashes; committing the same transaction twice returns true the second
   time; `UnsignedTransaction_sign` returns true when the unsigned transaction failed to load (check `status()`).
-- "Send all" sweeps every coin of a subaddress as long as the coins can pay the fee together, also coins worth less than the
-  fee of their own input; the fee for those inputs comes out of the larger coins (a small loss, at most one input fee per such
-  coin). Only when the whole set cannot pay are the coins below one input fee left in the wallet (patch `07`).
+- "Send all" sweeps every coin of a subaddress as long as the coins of each group of 64 can pay the fee of their transaction
+  together, also coins worth less than the fee of their own input; the fee for those inputs comes out of the larger coins (a
+  small loss, at most one input fee per such coin). A group that cannot pay even after the exchange of coins between the groups
+  (patch `07`) stays in the wallet as a whole, up to 64 coins, among them coins that could have paid for themselves: a coin that
+  is worth little more than its own fee, in a group with many coins that are worth less than the fee of their input, is not
+  swept. A set that is not larger than 64 coins is one group: if it cannot pay its fee, nothing is sent ("coins too small to
+  pay their fee").
 - A multi-destination payment from a wallet with a single coin gives an opaque error; `amount_sweep_all` together with an
   amount list sweeps everything.
-- When "send all" cannot split a very large set of coins (more than 64) into groups that pay their own fee, up to 63 coins
-  that could have paid theirs may stay in the wallet while the send reports success (it logs a warning; the amount of
-  the pending transaction shows what is sent). For assets other than SAL1 the dust handling of patch `07` does not
-  apply (the C API only sends SAL1).
+- The exchange of coins between the groups (patch `07`) is a heuristic, not a search for the best split: it can leave a group
+  out where another split would have paid. Coins that stay in the wallet are only logged (a warning); the amount of the
+  pending transaction shows what is sent. Where the sum of a group is barely above its fee, an output of the transaction can
+  have the amount 0 (not tried on the network). For assets other than SAL1 patch `07` arranges nothing
+  (the fee of a token transfer is paid separately; the C API only sends SAL1).
 - Outputs read from a cache written before 1.1.2 cannot be used for `return_payment` until the wallet is rescanned (the
   same as Salvium's own reader of old caches).
 - Writes to the subaddress tables by the refresh thread (as in Monero) are not locked against building a transaction
@@ -152,15 +159,17 @@ stayed at height 1); no upgrade test (`01`) ran there:
   balance and transfers; a half-cut cache is not overwritten and a copy of it is kept.
 - patches `02`–`05`, `07`, `08`: sends, "send all", coin selection, receive addresses beyond index 200 and the rejected
   inputs of the C functions, before and after fork 12.
-- patch `06`: unreadable caches, read-only folders, blocked renames and repeated opens.
-- patch `09`: "send all" from a wallet with funds on two subaddresses makes one transaction per subaddress; with a
-  subaddress that holds only a coin below its own fee, the other subaddress is still sent and the coin stays (the library
-  without the dust rule of `09` fails that case with "coins too small to pay their fee").
-- patch `10`: a failed commit of a two-transaction set, retried on the same object, sends every transaction exactly
-  once, for a failure of the first and of the second one tried. It makes a difference only when the first one is rejected
-  every time. Cold-signed transactions were not tested.
-- patch `11`: a cache that is damaged inside the file is dropped without keeping its notes (before: the notes read before
-  the damage were kept); a copy of the cache is kept.
+- patches `05` and `07` in their final form: checked as stand-alone changes to a Salvium v1.1.3c source tree (not this prepared
+  tree) with unit tests (17 tests of the wallet scan and the transaction builder, among them the exchange of a medium coin,
+  three groups that have to be repaired one after the other, a group dropped in the middle and the fee of the real output count)
+  and an offline testnet with a "send all" of 65 and 128 coins in several shapes. The Linux library built from this prepared
+  tree (fresh preparation and build, 315 exports, the markers of patches 01, 06, 07 and 08) then ran through the C API against
+  an offline testnet: payments to subaddresses 150 to 320 are seen and found again after a restore from the seed, also two in one
+  transaction and two in one block; a "send all" of 65 coins on one subaddress where the last two coins are worth 0.3 and 1.0
+  SAL and the 63 before them 0.001 SAL, and of 128 coins of four sizes, makes two transactions and sweeps everything (the same
+  shapes on a Salvium source tree without the patch fail with an unbalanced transaction; the library of the previous patch set was not
+  run through these cases); 151 block rewards make three transactions that cover
+  the unlocked balance. Windows, Android and iOS/macOS libraries of this patch set were not run.
 
 Anyone changing a patch should repeat the check for the old wallet file (`01`) first: without it, existing wallets open
 empty.

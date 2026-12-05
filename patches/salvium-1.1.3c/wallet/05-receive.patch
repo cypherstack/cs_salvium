@@ -2,53 +2,61 @@ Subject: [PATCH] wallet2: keep the subaddress lookahead beyond the highest used 
 
 A payment to a subaddress beyond the lookahead was not seen, and a restore from seed missed later subaddresses. The
 lookahead is expanded when a payment is found (the account and its caches are only touched when addresses were
-added), and the rest of the batch of blocks is scanned again with the wider set.
+added). The blocks of the batch that follow are scanned again with the wider set, one block at first, then in chunks
+that double up to 10 blocks while the set stays the same, so a batch with many payments is not scanned again after
+every one of them.
 
 Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory, in name order.
 ---
 --- a/salvium/src/wallet/wallet2.cpp
 +++ b/salvium/src/wallet/wallet2.cpp
-@@ -1739,7 +1739,9 @@ void wallet2::expand_subaddresses(const cryptonote::subaddress_index& index)
+@@ -1728,7 +1728,8 @@ void wallet2::expand_subaddresses(const cryptonote::subaddress_index& index)
      m_subaddress_labels[index.major].resize(index.minor + 1);
    }
--  // Add to the Carrot account
+   // Add to the Carrot account
 -  m_account.insert_subaddresses(new_addresses);
-+  // Add to the Carrot account.  Called for every received output: with nothing new to add, the account and
-+  // its address caches are left alone.
 +  if (!new_addresses.empty())
 +    m_account.insert_subaddresses(new_addresses);
  }
  //----------------------------------------------------------------------------------------------------
  void wallet2::create_one_off_subaddress(const cryptonote::subaddress_index& index)
-@@ -2822,6 +2822,8 @@
-     MINFO("Wallet received output: asset_type=" << enote_scan_info->asset_type << ", amount=" << enote_scan_info->amount << ", txid=" << txid); 
-     td.m_pk_index = enote_scan_info->main_tx_pubkey_index;
-     td.m_subaddr_index = subaddr_index_cn;
+@@ -2808,6 +2809,9 @@ void wallet2::process_new_scanned_transaction(
+     if (pool)
+         continue;
+ 
 +    // keep the lookahead beyond the highest subaddress that has received something
 +    expand_subaddresses(subaddr_index_cn);
-     td.m_mask = enote_scan_info->amount_blinding_factor;
-     td.m_recovered_spend_pubkey = enote_scan_info->address_spend_pubkey;
-     td.m_rct = tx.version >= 2;
-@@ -3661,9 +3663,11 @@
++
+     // update m_transfers view-incoming scan info, and default values
+     boost::unique_lock<boost::shared_mutex> lock(m_transfers_mutex);
+     transfer_details& td = m_transfers.emplace_back();
+@@ -3661,14 +3665,16 @@ void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vect
      }
    }; //tx_scan_job
  
 -  // create tx scanning jobs for all relevant tx outputs in all blocks
 -  size_t i = 0;
 -  size_t tx_output_idx = 0;
+-  while (i < blocks.size()) {
 +  // create tx scanning jobs for all relevant tx outputs in all blocks from first_block on
-+  const auto scan_blocks_from = [&](const size_t first_block, const size_t first_output_idx)
++  const auto scan_blocks = [&](const size_t first_block, const size_t end_block, const size_t first_output_idx)
 +  {
 +  size_t i = first_block;
 +  size_t tx_output_idx = first_output_idx;
-   while (i < blocks.size()) {
++  while (i < end_block) {
      tools::threadpool::waiter scan_blocks_waiter(tpool);
      for (size_t j = 0; j < 10; ++j)
-@@ -3702,11 +3706,23 @@
+     {
+-      if (i+j >= blocks.size()) break;
++      if (i+j >= end_block) break;
+       const parsed_block &par_blk = parsed_blocks.at(i+j);
+       const std::uint64_t height = start_height + i + j;
+       const bool skip_scan_for_this_block = should_skip_block(par_blk.block, height);
+@@ -3702,11 +3708,28 @@ void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vect
      }
      i+=10;
    }
-+  }; //scan_blocks_from
++  }; //scan_blocks
 +
 +  // A payment can widen the set of known subaddresses.  The blocks of this batch that are not
 +  // processed yet were scanned with the old set.
@@ -59,7 +67,12 @@ Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory,
 +    return n;
 +  };
 +  size_t scanned_subaddresses = count_subaddresses();
-+  scan_blocks_from(0, 0);
++  scan_blocks(0, blocks.size(), 0);
++  // The blocks [i, fresh_until) were scanned with the current set when block i is processed.  After a widening, the blocks behind
++  // the block that was scanned again are stale, and are scanned again right before they are processed:
++  // one block after a widening, then chunks that double up to 10 blocks while the set stays the same.
++  size_t fresh_until = blocks.size();
++  size_t rescan_chunk = 1;
  
    // Start processing blockchain entries with scanned outputs
    size_t current_index = start_height;
@@ -70,13 +83,20 @@ Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory,
    {
      const crypto::hash &bl_id = parsed_blocks[i].hash;
      const cryptonote::block &bl = parsed_blocks[i].block;
-@@ -3715,6 +3731,20 @@
+@@ -3715,6 +3738,29 @@ void wallet2::process_parsed_blocks(const uint64_t start_height, const std::vect
      for (const cryptonote::transaction &tx : parsed_blocks.at(i).txes)
        n_block_outputs += tx.vout.size();
      n_block_outputs += bl.protocol_tx.vout.size();
 +
++    if (i >= fresh_until)
++    {
++      fresh_until = std::min<size_t>(i + rescan_chunk, blocks.size());
++      rescan_chunk = std::min<size_t>(2 * rescan_chunk, 10);
++      scan_blocks(i, fresh_until, tx_output_idx);
++    }
++
 +    // Widen the set for everything this block pays to the wallet before the block is processed, and
-+    // scan again from this block while the set grows: a second payment in the same block, or in the
++    // scan from this block again while the set grows: a second payment in the same block, or in the
 +    // same transaction, may lie beyond the old set.
 +    for (;;)
 +    {
@@ -86,7 +106,9 @@ Apply with `patch -p1 -F0 -s --no-backup-if-mismatch` in the monero_c directory,
 +      if (count_subaddresses() == scanned_subaddresses)
 +        break;
 +      scanned_subaddresses = count_subaddresses();
-+      scan_blocks_from(i, tx_output_idx);
++      fresh_until = i + 1;
++      rescan_chunk = 1;
++      scan_blocks(i, fresh_until, tx_output_idx);
 +    }
      const epee::span<const std::optional<wallet::enote_view_incoming_scan_info_t>> enote_scan_infos_span(
        enote_scan_infos.data() + tx_output_idx, n_block_outputs);
