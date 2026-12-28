@@ -21,14 +21,9 @@ String get _libName {
   }
 }
 
-FfiSalviumC? _cachedBindings;
-FfiSalviumC get bindings => _cachedBindings ??= FfiSalviumC(
-      Platform.isIOS
-          ? DynamicLibrary.process()
-          : DynamicLibrary.open(
-              _libName,
-            ),
-    );
+final nativeLibrary =
+    Platform.isIOS ? DynamicLibrary.process() : DynamicLibrary.open(_libName);
+final bindings = FfiSalviumC(nativeLibrary);
 
 final defaultSeparatorStr = ";";
 final defaultSeparator = defaultSeparatorStr.toNativeUtf8().cast<Char>();

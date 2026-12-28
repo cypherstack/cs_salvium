@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:isolate';
 
@@ -5,6 +6,9 @@ import 'package:meta/meta.dart';
 
 import '../../cs_salvium.dart';
 import '../deprecated/get_height_by_date.dart';
+import '../isolated/account_history.dart';
+import '../isolated/input_selection.dart';
+import '../isolated/pending_drafts.dart';
 // ignore: unnecessary_import
 import '../enums/tx_type.dart'; // TODO: use directly once Output exposes typed asset/type fields
 import '../ffi_bindings/salvium_wallet_bindings.dart' as sal_ffi;
@@ -31,6 +35,62 @@ class SalviumWallet extends Wallet {
     })(),
   );
 
+  // All asynchronous native operations on one wallet share a queue. A
+  // failed operation must not poison the next one or prevent closing.
+  Future<void> _tail = Future.value();
+  Future<T> _run<T>(FutureOr<T> Function() action) {
+    if (isClosing || isClosed()) {
+      return Future.error(StateError('Wallet is closed'));
+    }
+    final next = _tail.then((_) => action());
+    _tail = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  final _poll = AccountPoll();
+  late final _drafts = PendingDrafts(_dispose);
+  bool _syncing = false;
+  bool _refreshMayBeRunning = false;
+  bool _paused = false;
+
+  /// pauseRefresh prevents a new scan but doesn't wait for the current one.
+  /// The pinned store implementation takes LOCK_REFRESH, so wait on it before
+  /// mutating wallet2's address table, output selection or daemon connection.
+  Future<T> _exclusive<T>(
+    FutureOr<T> Function() operation, {
+    bool payment = false,
+    bool invalidateDrafts = false,
+  }) =>
+      _run(() async {
+        final wallet = _getWalletPointer();
+        // Retire old handles before an attempted change, including failures.
+        if (invalidateDrafts) _drafts.invalidate();
+        _paused = true;
+        try {
+          if (_refreshMayBeRunning) {
+            sal_ffi.pauseWalletRefresh(wallet);
+            try {
+              await _store();
+            } catch (_) {
+              _drafts.invalidate();
+              rethrow;
+            }
+            _refreshMayBeRunning = false;
+          }
+          return await operation();
+        } finally {
+          _paused = false;
+          if (_syncing && !isClosing) {
+            _refreshMayBeRunning = true;
+            sal_ffi.startWalletRefresh(wallet);
+          } else if (payment) {
+            // wallet2 may restart refresh inside payment creation or commit.
+            sal_ffi.pauseWalletRefresh(wallet);
+            _refreshMayBeRunning = true;
+          }
+        }
+      });
+
   // instance pointers
   Pointer<Void>? _coinsPointer;
   Pointer<Void>? _transactionHistoryPointer;
@@ -46,7 +106,17 @@ class SalviumWallet extends Wallet {
   //  ==== private helpers =====================================================
 
   Transaction _transactionFrom(Pointer<Void> infoPointer) {
+    final transfers = sal_ffi.transactionTransfers(infoPointer);
     return Transaction(
+      isPoolPending: sal_ffi.isPoolPending(infoPointer),
+      isFailed: sal_ffi.isFailed(infoPointer),
+      transfers: [
+        for (final entry in transfers)
+          Recipient(
+            address: entry['address']!,
+            amount: BigInt.parse(entry['amount']!),
+          ),
+      ],
       asset: sal_ffi.getTransactionInfoAsset(infoPointer),
       displayLabel: sal_ffi.getTransactionInfoLabel(infoPointer),
       description: sal_ffi.getTransactionInfoDescription(infoPointer),
@@ -350,16 +420,17 @@ class SalviumWallet extends Wallet {
     required String viewKey,
     int networkType = 0,
     int restoreHeight = 0,
-  }) async => await restoreWalletFromKeys(
-    path: path,
-    password: password,
-    language: "", // not used when the viewKey is not empty
-    address: address,
-    viewKey: viewKey,
-    spendKey: "",
-    networkType: networkType,
-    restoreHeight: restoreHeight,
-  );
+  }) async =>
+      await restoreWalletFromKeys(
+        path: path,
+        password: password,
+        language: "", // not used when the viewKey is not empty
+        address: address,
+        viewKey: viewKey,
+        spendKey: "",
+        networkType: networkType,
+        restoreHeight: restoreHeight,
+      );
 
   /// Restores a Salvium wallet from private keys and address.
   ///
@@ -571,7 +642,9 @@ class SalviumWallet extends Wallet {
 
   @override
   @protected
-  Future<void> refreshOutputs() async {
+  Future<void> refreshOutputs() => _run(_refreshOutputs);
+
+  Future<void> _refreshOutputs() async {
     _coinsPointer = sal_ffi.getCoinsPointer(_getWalletPointer());
     final pointerAddress = _coinsPointer!.address;
     await Isolate.run(() {
@@ -581,7 +654,9 @@ class SalviumWallet extends Wallet {
 
   @override
   @protected
-  Future<void> refreshTransactions() async {
+  Future<void> refreshTransactions() => _run(_refreshTransactions);
+
+  Future<void> _refreshTransactions() async {
     _transactionHistoryPointer = sal_ffi.getTransactionHistoryPointer(
       _getWalletPointer(),
     );
@@ -619,13 +694,32 @@ class SalviumWallet extends Wallet {
     bool useSSL = false,
     bool isLightWallet = false,
     String? socksProxyAddress,
+  }) =>
+      _exclusive(
+        () => _connect(
+          daemonAddress: daemonAddress,
+          trusted: trusted,
+          daemonUsername: daemonUsername,
+          daemonPassword: daemonPassword,
+          useSSL: useSSL,
+          isLightWallet: isLightWallet,
+          socksProxyAddress: socksProxyAddress,
+        ),
+        invalidateDrafts: true,
+      );
+
+  Future<void> _connect({
+    required String daemonAddress,
+    required bool trusted,
+    String? daemonUsername,
+    String? daemonPassword,
+    bool useSSL = false,
+    bool isLightWallet = false,
+    String? socksProxyAddress,
   }) async {
-    Logging.log?.i("init (initConnection()) node address: $daemonAddress");
     final pointerAddress = _getWalletPointer().address;
 
-    // TODO: do something with return value?
-    // return value matters? If so, whats the point of checking status below?
-    final _ = await Isolate.run(() {
+    final initialized = await Isolate.run(() {
       return sal_ffi.initWallet(
         Pointer.fromAddress(pointerAddress),
         daemonAddress: daemonAddress,
@@ -639,6 +733,9 @@ class SalviumWallet extends Wallet {
 
     sal_ffi.checkWalletStatus(_getWalletPointer());
 
+    if (!initialized) {
+      throw StateError('Failed to initialize daemon connection');
+    }
     sal_ffi.setTrustedDaemon(_getWalletPointer(), arg: trusted);
   }
 
@@ -670,7 +767,9 @@ class SalviumWallet extends Wallet {
   // }
 
   @override
-  Future<bool> isConnectedToDaemon() async {
+  Future<bool> isConnectedToDaemon() => _run(_isConnectedToDaemon);
+
+  Future<bool> _isConnectedToDaemon() async {
     final address = _getWalletPointer().address;
     final result = await Isolate.run(() {
       return sal_ffi.isConnected(Pointer.fromAddress(address));
@@ -679,7 +778,9 @@ class SalviumWallet extends Wallet {
   }
 
   @override
-  Future<bool> isSynced() async {
+  Future<bool> isSynced() => _run(_isSynced);
+
+  Future<bool> _isSynced() async {
     // So `Wallet_synchronized` will return true even if doing a rescan.
     // As such, we'll just do an approximation and assume (probably wrongly so)
     // that current sync/scan height and daemon height calls will return sane
@@ -758,17 +859,25 @@ class SalviumWallet extends Wallet {
 
   @override
   Address getAddress({int accountIndex = 0, int addressIndex = 0}) {
-    final address = Address(
+    final wallet = _account(accountIndex);
+    RangeError.checkValueInInterval(
+      addressIndex,
+      0,
+      0xffffffff,
+      'addressIndex',
+    );
+    return Address(
       value: sal_ffi.getWalletAddress(
-        _getWalletPointer(),
+        wallet,
         accountIndex: accountIndex,
         addressIndex: addressIndex,
       ),
       account: accountIndex,
       index: addressIndex,
+      label: addressIndex < sal_ffi.addressCount(wallet, accountIndex)
+          ? sal_ffi.addressLabel(wallet, accountIndex, addressIndex)
+          : '',
     );
-
-    return address;
   }
 
   @override
@@ -790,7 +899,9 @@ class SalviumWallet extends Wallet {
 
   @override
   void startSyncing({Duration interval = const Duration(seconds: 10)}) {
-    // 10 seconds seems to be the default in monero core
+    _syncing = true;
+    if (_paused) return;
+    _refreshMayBeRunning = true;
     sal_ffi.setWalletAutoRefreshInterval(
       _getWalletPointer(),
       millis: interval.inMilliseconds,
@@ -801,6 +912,8 @@ class SalviumWallet extends Wallet {
 
   @override
   void stopSyncing() {
+    _syncing = false;
+    if (_paused) return;
     sal_ffi.pauseWalletRefresh(_getWalletPointer());
     sal_ffi.stopWallet(_getWalletPointer());
   }
@@ -817,7 +930,10 @@ class SalviumWallet extends Wallet {
 
   /// returns true on success
   @override
-  Future<bool> rescanBlockchain() async {
+  Future<bool> rescanBlockchain() =>
+      _exclusive(_rescanBlockchain, invalidateDrafts: true);
+
+  Future<bool> _rescanBlockchain() async {
     final address = _getWalletPointer().address;
     final result = await Isolate.run(() {
       return sal_ffi.rescanWalletBlockchain(Pointer.fromAddress(address));
@@ -827,86 +943,102 @@ class SalviumWallet extends Wallet {
 
   @override
   BigInt getBalance({int accountIndex = 0}) => BigInt.from(
-    sal_ffi.getWalletBalance(_getWalletPointer(), accountIndex: accountIndex),
-  );
+        sal_ffi.getWalletBalance(
+          _account(accountIndex),
+          accountIndex: accountIndex,
+        ),
+      );
 
   @override
   BigInt getUnlockedBalance({int accountIndex = 0}) => BigInt.from(
-    sal_ffi.getWalletUnlockedBalance(
-      _getWalletPointer(),
-      accountIndex: accountIndex,
-    ),
-  );
+        sal_ffi.getWalletUnlockedBalance(
+          _account(accountIndex),
+          accountIndex: accountIndex,
+        ),
+      );
 
-  // @override
-  // List<Account> getAccounts({bool includeSubaddresses = false}) {
-  //   final accountsCount =
-  //       salvium.Wallet_numSubaddressAccounts(_getWalletPointer());
-  //   final accountsPointer =
-  //       salvium.Wallet_subaddressAccount(_getWalletPointer());
-  //   final accountsSize = salvium.AddressBook_getAll_size(accountsPointer);
-  //
-  //   print("accountsSize: $accountsSize");
-  //   print("accountsCount: $accountsCount");
-  //
-  //   final List<Account> accounts = [];
-  //
-  //   for (int i = 0; i < accountsCount; i++) {
-  //     final primaryAddress = getAddress(accountIndex: i, addressIndex: 0);
-  //     final List<Address> subAddresses = [];
-  //
-  //     if (includeSubaddresses) {
-  //       final subaddressCount = salvium.Wallet_numSubaddresses(
-  //         _getWalletPointer(),
-  //         accountIndex: i,
-  //       );
-  //       for (int j = 0; j < subaddressCount; j++) {
-  //         final address = getAddress(accountIndex: i, addressIndex: j);
-  //         subAddresses.add(address);
-  //       }
-  //     }
-  //
-  //     final account = Account(
-  //       index: i,
-  //       primaryAddress: primaryAddress.value,
-  //       balance: BigInt.from(getBalance(accountIndex: i)),
-  //       unlockedBalance: BigInt.from(getUnlockedBalance(accountIndex: i)),
-  //       subaddresses: subAddresses,
-  //     );
-  //
-  //     accounts.add(account);
-  //   }
-  //
-  //   return accounts;
-  //
-  //   // throw UnimplementedError("TODO");
-  // }
-  //
-  // @override
-  // Account getAccount(int accountIdx, {bool includeSubaddresses = false}) {
-  //   throw UnimplementedError("TODO");
-  // }
-  //
-  // @override
-  // void createAccount({String? label}) {
-  //   salvium.Wallet_addSubaddressAccount(_getWalletPointer(),
-  //       label: label ?? "");
-  // }
-  //
-  // @override
-  // void setAccountLabel(int accountIdx, String label) {
-  //   throw UnimplementedError("TODO");
-  // }
-  //
-  // @override
-  // void setSubaddressLabel(int accountIdx, int addressIdx, String label) {
-  //   salvium.Wallet_setSubaddressLabel(
-  //     _getWalletPointer(),
-  //     accountIndex: accountIdx,
-  //     addressIndex: addressIdx,
-  //     label: label,
-  //   );
-  // }
+  Pointer<Void> _account(int index) {
+    final wallet = _getWalletPointer();
+    RangeError.checkValueInInterval(
+      index,
+      0,
+      sal_ffi.accountCount(wallet) - 1,
+      'accountIndex',
+    );
+    return wallet;
+  }
+
+  Account _readAccount(int index) {
+    final wallet = _account(index);
+    return Account(
+      index: index,
+      label: sal_ffi.addressLabel(wallet, index, 0),
+      primaryAddress: sal_ffi.getWalletAddress(wallet, accountIndex: index),
+      addressCount: sal_ffi.addressCount(wallet, index),
+      balance: getBalance(accountIndex: index),
+      unlockedBalance: getUnlockedBalance(accountIndex: index),
+    );
+  }
+
+  @override
+  Future<List<Account>> getAccounts() => _run(
+        () => List.generate(
+          sal_ffi.accountCount(_getWalletPointer()),
+          _readAccount,
+          growable: false,
+        ),
+      );
+
+  Future<T> _write<T>(T Function(Pointer<Void>) change) => _exclusive(() async {
+        final wallet = _getWalletPointer();
+        final value = change(wallet);
+        sal_ffi.checkWalletStatus(wallet);
+        await _store();
+        return value;
+      });
+
+  @override
+  Future<Account> createAccount({String label = ''}) => _write((wallet) {
+        final i = sal_ffi.accountCount(wallet);
+        sal_ffi.addAccount(wallet, label);
+        if (sal_ffi.accountCount(wallet) != i + 1) {
+          throw StateError('Account was not registered');
+        }
+        return _readAccount(i);
+      });
+
+  @override
+  Future<void> setAccountLabel(int accountIndex, String label) =>
+      setSubaddressLabel(accountIndex, 0, label);
+
+  @override
+  Future<Address> createSubaddress(int accountIndex, {String label = ''}) =>
+      _write((wallet) {
+        _account(accountIndex);
+        final i = sal_ffi.addressCount(wallet, accountIndex);
+        sal_ffi.addSubaddress(wallet, accountIndex, label);
+        if (sal_ffi.addressCount(wallet, accountIndex) != i + 1) {
+          throw StateError('Address was not registered');
+        }
+        return getAddress(accountIndex: accountIndex, addressIndex: i);
+      });
+
+  @override
+  Future<void> setSubaddressLabel(
+    int accountIndex,
+    int addressIndex,
+    String label,
+  ) =>
+      _write((wallet) {
+        _account(accountIndex);
+        RangeError.checkValueInInterval(
+          addressIndex,
+          0,
+          sal_ffi.addressCount(wallet, accountIndex) - 1,
+          'addressIndex',
+        );
+        sal_ffi.setAddressLabel(wallet, accountIndex, addressIndex, label);
+      });
 
   @override
   String getTxKey(String txid) {
@@ -914,73 +1046,101 @@ class SalviumWallet extends Wallet {
   }
 
   @override
-  Future<Transaction> getTx(String txid, {bool refresh = false}) async {
-    if (refresh) {
-      await refreshTransactions();
-    }
-
-    return _transactionFrom(
-      sal_ffi.getTransactionInfoPointerByTxid(
-        _transactionHistoryPointer!,
-        txid: txid,
-      ),
-    );
-  }
+  Future<Transaction> getTx(String txid, {bool refresh = false}) async =>
+      (await getTxs(txids: {txid}, refresh: refresh)).first;
 
   @override
   Future<List<Transaction>> getTxs({
     required Set<String> txids,
     bool refresh = false,
-  }) async {
-    if (txids.isEmpty) {
-      return [];
-    }
-
-    if (refresh) {
-      await refreshTransactions();
-    }
-
-    final List<Transaction> result = [];
-    for (final txid in txids) {
-      result.add(await getTx(txid, refresh: false));
-    }
-    return result;
-  }
+  }) =>
+      _readTransactions(refresh, Set.of(txids));
 
   @override
-  Future<List<Transaction>> getAllTxs({bool refresh = false}) async {
-    if (refresh) {
-      await refreshTransactions();
-    }
+  Future<List<Transaction>> getAllTxs({bool refresh = false}) =>
+      _readTransactions(refresh, null);
 
-    final size = transactionCount();
+  Future<List<Transaction>> _readTransactions(bool refresh, Set<String>? ids) =>
+      _run(() async {
+        if (refresh || _transactionHistoryPointer == null) {
+          await _refreshTransactions();
+        }
+        return _historyRows(
+          _getWalletPointer(),
+          refresh: false,
+          txids: ids,
+          decode: (row, _) => _transactionFrom(row),
+        );
+      });
 
-    return List.generate(
-      size,
-      (index) => _transactionFrom(
-        sal_ffi.getTransactionInfoPointer(
-          _transactionHistoryPointer!,
-          index: index,
+  @override
+  Future<List<String>> getAllTxids({bool refresh = false}) => _run(() async {
+        if (refresh || _transactionHistoryPointer == null) {
+          await _refreshTransactions();
+        }
+        return _historyRows(
+          _getWalletPointer(),
+          refresh: false,
+          decode: (_, hash) => hash,
+        );
+      });
+
+  @override
+  Future<(bool, BigInt, BigInt)> pollAccounts() => _run(_pollAccounts);
+
+  Future<(bool, BigInt, BigInt)> _pollAccounts() async {
+    final address = _getWalletPointer().address;
+    final (accounts, history, outputs) = await Isolate.run(() {
+      final walletPointer = Pointer<Void>.fromAddress(address);
+      final accounts = List.generate(
+        sal_ffi.accountCount(walletPointer),
+        (i) => (
+          sal_ffi.addressCount(walletPointer, i),
+          sal_ffi.getWalletBalance(walletPointer, accountIndex: i),
+          sal_ffi.getWalletUnlockedBalance(walletPointer, accountIndex: i),
         ),
+      );
+      final history = _historyRows<HistoryState>(
+        walletPointer,
+        refresh: true,
+        decode: (row, hash) => (
+          hash,
+          sal_ffi.getTransactionInfoAccount(row),
+          sal_ffi.getTransactionInfoAmount(row),
+          sal_ffi.getTransactionInfoIsSpend(row),
+          sal_ffi.getTransactionInfoBlockHeight(row),
+          sal_ffi.isPoolPending(row),
+          sal_ffi.isFailed(row),
+        ),
+      );
+      final coins = sal_ffi.getCoinsPointer(walletPointer);
+      sal_ffi.refreshCoins(coins);
+      final outputs = List.generate(sal_ffi.getCoinsCount(coins), (index) {
+        final row = sal_ffi.getCoinInfoPointer(coins, index);
+        if (row == nullptr) throw StateError('Missing output row');
+        return (
+          sal_ffi.getHashForCoinsInfo(row),
+          sal_ffi.getInternalOutputIndexForCoinsInfo(row),
+          sal_ffi.coinAccount(row),
+          sal_ffi.coinAddressIndex(row),
+          sal_ffi.getSpentHeightForCoinsInfo(row),
+          sal_ffi.isSpentCoinsInfo(row),
+          sal_ffi.isUnlockedCoinsInfo(row),
+          sal_ffi.isFrozenCoinsInfo(row),
+        );
+      });
+
+      return (accounts, history, outputs);
+    });
+    return (
+      _poll.changed(accounts, history, outputs),
+      accounts.fold<BigInt>(
+        BigInt.zero,
+        (sum, a) => sum + BigInt.from(a.$2),
       ),
-    );
-  }
-
-  @override
-  Future<List<String>> getAllTxids({bool refresh = false}) async {
-    if (refresh) {
-      await refreshTransactions();
-    }
-
-    final size = transactionCount();
-
-    return List.generate(
-      size,
-      (index) => sal_ffi.getTransactionInfoHash(
-        sal_ffi.getTransactionInfoPointer(
-          _transactionHistoryPointer!,
-          index: index,
-        ),
+      accounts.fold<BigInt>(
+        BigInt.zero,
+        (sum, a) => sum + BigInt.from(a.$3),
       ),
     );
   }
@@ -989,10 +1149,16 @@ class SalviumWallet extends Wallet {
   Future<List<Output>> getOutputs({
     bool includeSpent = false,
     bool refresh = false,
+  }) =>
+      _run(() => _outputs(includeSpent: includeSpent, refresh: refresh));
+
+  Future<List<Output>> _outputs({
+    bool includeSpent = false,
+    bool refresh = false,
   }) async {
     try {
-      if (refresh) {
-        await refreshOutputs();
+      if (refresh || _coinsPointer == null) {
+        await _refreshOutputs();
       }
       final count = sal_ffi.getCoinsCount(_coinsPointer!);
 
@@ -1018,6 +1184,8 @@ class SalviumWallet extends Wallet {
 
           if (includeSpent || !spent) {
             final utxo = Output(
+              accountIndex: sal_ffi.coinAccount(coinInfoPointer),
+              addressIndex: sal_ffi.coinAddressIndex(coinInfoPointer),
               address: sal_ffi.getAddressForCoinsInfo(coinInfoPointer),
               hash: hash,
               keyImage: sal_ffi.getKeyImageForCoinsInfo(coinInfoPointer),
@@ -1050,7 +1218,10 @@ class SalviumWallet extends Wallet {
   }
 
   @override
-  Future<bool> exportKeyImages({
+  Future<bool> exportKeyImages({required String filename, bool all = false}) =>
+      _run(() => _exportKeyImages(filename: filename, all: all));
+
+  Future<bool> _exportKeyImages({
     required String filename,
     bool all = false,
   }) async {
@@ -1065,7 +1236,12 @@ class SalviumWallet extends Wallet {
   }
 
   @override
-  Future<bool> importKeyImages({required String filename}) async {
+  Future<bool> importKeyImages({required String filename}) => _exclusive(
+        () => _importKeyImages(filename: filename),
+        invalidateDrafts: true,
+      );
+
+  Future<bool> _importKeyImages({required String filename}) async {
     final pointerAddress = _getWalletPointer().address;
     return await Isolate.run(() {
       return sal_ffi.importWalletKeyImages(
@@ -1076,48 +1252,40 @@ class SalviumWallet extends Wallet {
   }
 
   @override
-  Future<void> freezeOutput(String keyImage) async {
-    if (keyImage.isEmpty) {
-      throw Exception("Attempted freeze of empty keyImage.");
-    }
-
-    final count = sal_ffi.getAllCoinsSize(_coinsPointer!);
-    for (int i = 0; i < count; i++) {
-      if (keyImage ==
-          sal_ffi.getKeyImageForCoinsInfo(
-            sal_ffi.getCoinInfoPointer(_coinsPointer!, i),
-          )) {
-        sal_ffi.freezeCoin(_coinsPointer!, index: i);
-        return;
-      }
-    }
-
-    throw Exception(
-      "Can't freeze utxo for the gen keyImage if it cannot be found. *points at temple*",
-    );
-  }
+  Future<void> freezeOutput(String keyImage) => _setFrozen(keyImage, true);
 
   @override
-  Future<void> thawOutput(String keyImage) async {
-    if (keyImage.isEmpty) {
-      throw Exception("Attempted thaw of empty keyImage.");
-    }
+  Future<void> thawOutput(String keyImage) => _setFrozen(keyImage, false);
 
-    final count = sal_ffi.getAllCoinsSize(_coinsPointer!);
-    for (int i = 0; i < count; i++) {
-      if (keyImage ==
-          sal_ffi.getKeyImageForCoinsInfo(
-            sal_ffi.getCoinInfoPointer(_coinsPointer!, i),
-          )) {
-        sal_ffi.thawCoin(_coinsPointer!, index: i);
-        return;
-      }
-    }
-
-    throw Exception(
-      "Can't thaw utxo for the gen keyImage if it cannot be found. *points at temple*",
-    );
-  }
+  Future<void> _setFrozen(String image, bool frozen) => _exclusive(
+        () async {
+          if (image.isEmpty) throw ArgumentError('Missing key image');
+          await _refreshOutputs();
+          final coins = _coinsPointer!;
+          final count = sal_ffi.getCoinsCount(coins);
+          int? index;
+          for (var i = 0; i < count; i++) {
+            final row = sal_ffi.getCoinInfoPointer(coins, i);
+            if (row == nullptr) throw StateError('Missing output row');
+            if (image != sal_ffi.getKeyImageForCoinsInfo(row)) continue;
+            if (index != null) throw StateError('Ambiguous key image');
+            index = i;
+          }
+          if (index == null) throw StateError('No matching output');
+          if (frozen) {
+            sal_ffi.freezeCoin(coins, index: index);
+          } else {
+            sal_ffi.thawCoin(coins, index: index);
+          }
+          final updated = sal_ffi.getCoinInfoPointer(coins, index);
+          if (updated == nullptr ||
+              sal_ffi.getKeyImageForCoinsInfo(updated) != image ||
+              sal_ffi.isFrozenCoinsInfo(updated) != frozen) {
+            throw StateError('Could not update output freeze state');
+          }
+        },
+        invalidateDrafts: true,
+      );
 
   @override
   Future<PendingTransaction> createTx({
@@ -1127,53 +1295,15 @@ class SalviumWallet extends Wallet {
     List<Output>? preferredInputs,
     String paymentId = "",
     bool sweep = false,
-  }) async {
-    final List<String>? processedInputs;
-    if (preferredInputs != null) {
-      processedInputs = await checkAndProcessInputs(
-        inputs: preferredInputs,
-        sendAmount: output.amount,
-        sweep: sweep,
+  }) =>
+      _prepare(
+        [output],
+        priority,
+        accountIndex,
+        paymentId,
+        preferredInputs == null ? null : List.unmodifiable(preferredInputs),
+        sweep,
       );
-    } else {
-      processedInputs = null;
-    }
-    final inputsToUse = preferredInputs ?? <Output>[];
-
-    try {
-      final walletPointerAddress = _getWalletPointer().address;
-      final pendingTxPointer = Pointer<Void>.fromAddress(
-        await Isolate.run(() {
-          final tx = sal_ffi.createTransaction(
-            Pointer.fromAddress(walletPointerAddress),
-            address: output.address,
-            paymentId: paymentId,
-            amount: sweep ? 0 : output.amount.toInt(),
-            pendingTransactionPriority: priority.value,
-            subaddressAccount: accountIndex,
-            preferredInputs: inputsToUse.map((e) => e.keyImage).toList(),
-          );
-          return tx.address;
-        }),
-      );
-
-      sal_ffi.checkPendingTransactionStatus(pendingTxPointer);
-
-      return PendingTransaction(
-        amount: BigInt.from(
-          sal_ffi.getPendingTransactionAmount(pendingTxPointer),
-        ),
-        fee: BigInt.from(sal_ffi.getPendingTransactionFee(pendingTxPointer)),
-        txid: sal_ffi.getPendingTransactionTxid(pendingTxPointer),
-        hex: sal_ffi.getPendingTransactionHex(pendingTxPointer),
-        pointerAddress: pendingTxPointer.address,
-      );
-    } finally {
-      if (processedInputs != null) {
-        await postProcessInputs(keyImages: processedInputs);
-      }
-    }
-  }
 
   @override
   Future<PendingTransaction> createStakeTx({
@@ -1182,53 +1312,16 @@ class SalviumWallet extends Wallet {
     required int accountIndex,
     List<Output>? preferredInputs,
     String paymentId = "",
-  }) async {
-    final List<String>? processedInputs;
-    if (preferredInputs != null) {
-      processedInputs = await checkAndProcessInputs(
-        inputs: preferredInputs,
-        sendAmount: output.amount,
-        sweep: false,
+  }) =>
+      _prepare(
+        [output],
+        priority,
+        accountIndex,
+        paymentId,
+        preferredInputs == null ? null : List.unmodifiable(preferredInputs),
+        false,
+        stake: true,
       );
-    } else {
-      processedInputs = null;
-    }
-    final inputsToUse = preferredInputs ?? <Output>[];
-
-    try {
-      final walletPointerAddress = _getWalletPointer().address;
-      final pendingTxPointer = Pointer<Void>.fromAddress(
-        await Isolate.run(() {
-          final tx = sal_ffi.createStakeTransaction(
-            Pointer.fromAddress(walletPointerAddress),
-            address: output.address,
-            paymentId: paymentId,
-            amount: output.amount.toInt(),
-            pendingTransactionPriority: priority.value,
-            subaddressAccount: accountIndex,
-            preferredInputs: inputsToUse.map((e) => e.keyImage).toList(),
-          );
-          return tx.address;
-        }),
-      );
-
-      sal_ffi.checkPendingTransactionStatus(pendingTxPointer);
-
-      return PendingTransaction(
-        amount: BigInt.from(
-          sal_ffi.getPendingTransactionAmount(pendingTxPointer),
-        ),
-        fee: BigInt.from(sal_ffi.getPendingTransactionFee(pendingTxPointer)),
-        txid: sal_ffi.getPendingTransactionTxid(pendingTxPointer),
-        hex: sal_ffi.getPendingTransactionHex(pendingTxPointer),
-        pointerAddress: pendingTxPointer.address,
-      );
-    } finally {
-      if (processedInputs != null) {
-        await postProcessInputs(keyImages: processedInputs);
-      }
-    }
-  }
 
   @override
   Future<PendingTransaction> createTxMultiDest({
@@ -1238,73 +1331,191 @@ class SalviumWallet extends Wallet {
     String paymentId = "",
     List<Output>? preferredInputs,
     bool sweep = false,
-  }) async {
-    final List<String>? processedInputs;
-    if (preferredInputs != null) {
-      processedInputs = await checkAndProcessInputs(
-        inputs: preferredInputs,
-        sendAmount: outputs
-            .map((e) => e.amount)
-            .fold(BigInt.zero, (p, e) => p + e),
-        sweep: sweep,
-      );
-    } else {
-      processedInputs = null;
-    }
-    final inputsToUse = preferredInputs ?? <Output>[];
-
-    try {
-      final walletPointerAddress = _getWalletPointer().address;
-      final pendingTxPointer = Pointer<Void>.fromAddress(
-        await Isolate.run(() {
-          final tx = sal_ffi.createTransactionMultiDest(
-            Pointer.fromAddress(walletPointerAddress),
-            paymentId: paymentId,
-            addresses: outputs.map((e) => e.address).toList(),
-            isSweepAll: sweep,
-            amounts: outputs.map((e) => e.amount.toInt()).toList(),
-            pendingTransactionPriority: priority.value,
-            subaddressAccount: accountIndex,
-            preferredInputs: inputsToUse.map((e) => e.keyImage).toList(),
-          );
-          return tx.address;
-        }),
+  }) =>
+      _prepare(
+        List.unmodifiable(outputs),
+        priority,
+        accountIndex,
+        paymentId,
+        preferredInputs == null ? null : List.unmodifiable(preferredInputs),
+        sweep,
       );
 
-      sal_ffi.checkPendingTransactionStatus(pendingTxPointer);
-
-      return PendingTransaction(
-        amount: BigInt.from(
-          sal_ffi.getPendingTransactionAmount(pendingTxPointer),
+  Future<PendingTransaction> _prepare(
+    List<Recipient> outputs,
+    TransactionPriority priority,
+    int account,
+    String paymentId,
+    List<Output>? selected,
+    bool sweep, {
+    bool stake = false,
+  }) =>
+      _exclusive(
+        () => _makeDraft(
+          outputs,
+          priority,
+          account,
+          paymentId,
+          selected,
+          sweep,
+          stake: stake,
         ),
-        fee: BigInt.from(sal_ffi.getPendingTransactionFee(pendingTxPointer)),
-        txid: sal_ffi.getPendingTransactionTxid(pendingTxPointer),
-        hex: sal_ffi.getPendingTransactionHex(pendingTxPointer),
-        pointerAddress: pendingTxPointer.address,
+        payment: true,
       );
-    } finally {
-      if (processedInputs != null) {
-        await postProcessInputs(keyImages: processedInputs);
+
+  Future<PendingTransaction> _makeDraft(
+    List<Recipient> outputs,
+    TransactionPriority priority,
+    int account,
+    String paymentId,
+    List<Output>? selected,
+    bool sweep, {
+    bool stake = false,
+  }) async {
+    final wallet = _account(account);
+    if (isViewOnly()) throw StateError('View-only wallets cannot spend');
+    if (outputs.isEmpty || (sweep && outputs.length != 1)) {
+      throw ArgumentError('Invalid recipient count');
+    }
+    if (outputs.any(
+      (r) =>
+          r.address.isEmpty ||
+          r.address.contains('\x00') ||
+          r.address.contains(';') ||
+          r.amount.isNegative ||
+          !r.amount.isValidInt ||
+          (!sweep && r.amount == BigInt.zero),
+    )) {
+      throw ArgumentError('Invalid destination or amount');
+    }
+    final total = outputs.fold<BigInt>(BigInt.zero, (sum, e) => sum + e.amount);
+    if (!total.isValidInt) throw ArgumentError('Amount out of range');
+    final inputs = selected != null || sweep
+        ? selectInputs(
+            accountIndex: account,
+            selected: selected,
+            live: await _outputs(refresh: true),
+            sendAmount: total,
+            sweep: sweep,
+          )
+        : const <String>[];
+    if (!sweep && total >= getUnlockedBalance(accountIndex: account)) {
+      throw StateError('Source account cannot cover the amount and fee');
+    }
+    final address = wallet.address;
+    final pointer = Pointer<Void>.fromAddress(
+      await Isolate.run(() {
+        final w = Pointer<Void>.fromAddress(address);
+        if (stake) {
+          return sal_ffi
+              .createStakeTransaction(
+                w,
+                address: outputs.single.address,
+                paymentId: paymentId,
+                amount: total.toInt(),
+                pendingTransactionPriority: priority.value,
+                subaddressAccount: account,
+                preferredInputs: inputs,
+              )
+              .address;
+        }
+        if (outputs.length == 1) {
+          return sal_ffi
+              .createTransaction(
+                w,
+                address: outputs.single.address,
+                paymentId: paymentId,
+                amount: sweep ? 0 : total.toInt(),
+                pendingTransactionPriority: priority.value,
+                subaddressAccount: account,
+                preferredInputs: inputs,
+              )
+              .address;
+        }
+        return sal_ffi
+            .createTransactionMultiDest(
+              w,
+              addresses: outputs.map((r) => r.address).toList(),
+              paymentId: paymentId,
+              amounts: outputs.map((r) => r.amount.toInt()).toList(),
+              isSweepAll: false,
+              pendingTransactionPriority: priority.value,
+              subaddressAccount: account,
+              preferredInputs: inputs,
+            )
+            .address;
+      }),
+    );
+    if (pointer == nullptr) throw StateError('No pending transaction');
+    try {
+      sal_ffi.checkPendingTransactionStatus(pointer);
+      final count = sal_ffi.pendingCount(pointer);
+      verifyPendingAccounts(
+        account,
+        count,
+        sal_ffi.pendingAccounts(pointer),
+      );
+      final pending = PendingTransaction(
+        accountIndex: account,
+        amount: BigInt.from(sal_ffi.getPendingTransactionAmount(pointer)),
+        fee: BigInt.from(sal_ffi.getPendingTransactionFee(pointer)),
+        txid: sal_ffi.getPendingTransactionTxid(pointer, separator: ';'),
+        hex: sal_ffi.getPendingTransactionHex(pointer, separator: ';'),
+        pointerAddress: pointer.address,
+      );
+      if (pending.txids.length != count ||
+          pending.hexes.length != count ||
+          pending.txids.any((e) => e.isEmpty) ||
+          pending.hexes.any((e) => e.isEmpty)) {
+        throw StateError('Missing split payment details');
       }
+      _drafts.add(pending);
+      return pending;
+    } catch (_) {
+      sal_ffi.disposeTransaction(wallet, pointer);
+      rethrow;
+    }
+  }
+
+  void _dispose(PendingTransaction tx) => sal_ffi.disposeTransaction(
+        _getWalletPointer(),
+        Pointer.fromAddress(tx.pointerAddress),
+      );
+
+  @override
+  Future<void> discardTx(PendingTransaction tx) =>
+      _run(() => _drafts.discard(tx));
+
+  @override
+  Future<void> commitTx(PendingTransaction tx) =>
+      _exclusive(() => _commitTx(tx), payment: true);
+
+  Future<void> _commitTx(PendingTransaction tx) async {
+    _drafts.take(tx);
+    final pointer = Pointer<Void>.fromAddress(tx.pointerAddress);
+    try {
+      _account(tx.accountIndex);
+      verifyPendingAccounts(
+        tx.accountIndex,
+        sal_ffi.pendingCount(pointer),
+        sal_ffi.pendingAccounts(pointer),
+      );
+      final address = tx.pointerAddress;
+      final sent = await Isolate.run(
+        () => sal_ffi.commitPendingTransaction(Pointer.fromAddress(address)),
+      );
+      sal_ffi.checkPendingTransactionStatus(pointer);
+      if (!sent) throw StateError('Payment was not committed');
+    } finally {
+      sal_ffi.disposeTransaction(_getWalletPointer(), pointer);
     }
   }
 
   @override
-  Future<void> commitTx(PendingTransaction tx) async {
-    // TODO: check if the return value should be used in any way or if it is ok to rely on the status check below?
-    final _ = await Isolate.run(() {
-      return sal_ffi.commitPendingTransaction(
-        Pointer<Void>.fromAddress(tx.pointerAddress),
-      );
-    });
+  Future<String> signMessage(String message, String address) =>
+      _run(() => _signMessage(message, address));
 
-    sal_ffi.checkPendingTransactionStatus(
-      Pointer<Void>.fromAddress(tx.pointerAddress),
-    );
-  }
-
-  @override
-  Future<String> signMessage(String message, String address) async {
+  Future<String> _signMessage(String message, String address) async {
     final pointerAddress = _getWalletPointer().address;
     return await Isolate.run(() {
       return sal_ffi.signMessageWith(
@@ -1317,6 +1528,13 @@ class SalviumWallet extends Wallet {
 
   @override
   Future<bool> verifyMessage(
+    String message,
+    String address,
+    String signature,
+  ) =>
+      _run(() => _verifyMessage(message, address, signature));
+
+  Future<bool> _verifyMessage(
     String message,
     String address,
     String signature,
@@ -1368,33 +1586,68 @@ class SalviumWallet extends Wallet {
   }
 
   @override
-  Future<void> save() async {
-    final pointerAddress = _getWalletPointer().address;
-    await Isolate.run(() {
-      sal_ffi.storeWallet(Pointer.fromAddress(pointerAddress), path: "");
-    });
+  Future<void> save() => _run(_store);
+
+  Future<void> _store() async {
+    final address = _getWalletPointer().address;
+    final saved = await Isolate.run(
+      () => sal_ffi.storeWallet(Pointer.fromAddress(address), path: ''),
+    );
+    if (!saved) throw StateError('Unable to save wallet');
   }
 
-  // TODO probably get rid of this. Not a good API/Design
-  bool isClosing = false;
+  bool get isClosing => _closing != null;
+  Future<void>? _closing;
+
   @override
-  Future<void> close({bool save = false}) async {
-    if (isClosed() || isClosing) return;
-    isClosing = true;
-    stopSyncing();
+  Future<void> close({bool save = false}) {
+    if (isClosed()) return Future.value();
+    return _closing ??= _close(save).whenComplete(() => _closing = null);
+  }
+
+  Future<void> _close(bool save) async {
     stopListeners();
-
-    if (save) {
-      await this.save();
+    stopAutoSaving();
+    await _tail;
+    stopSyncing();
+    _drafts.invalidate();
+    if (save) await _store();
+    if (!sal_wm_ffi.closeWallet(
+      _walletManagerPointer,
+      _getWalletPointer(),
+      false,
+    )) {
+      throw StateError('Failed to close wallet');
     }
-
-    sal_wm_ffi.closeWallet(_walletManagerPointer, _getWalletPointer(), save);
     _walletPointer = null;
-    isClosing = false;
+    _coinsPointer = _transactionHistoryPointer = null;
   }
 
   @override
   bool isClosed() {
     return _walletPointer == null;
   }
+}
+
+List<T> _historyRows<T>(
+  Pointer<Void> wallet, {
+  required bool refresh,
+  required T Function(Pointer<Void>, String) decode,
+  Set<String>? txids,
+}) {
+  final history = sal_ffi.getTransactionHistoryPointer(wallet);
+  if (refresh) sal_ffi.refreshTransactionHistory(history);
+  return readHistoryRows(
+    count: sal_ffi.getTransactionHistoryCount(history),
+    read: (index) {
+      final row = sal_ffi.getTransactionInfoPointer(history, index: index);
+      if (row == nullptr) {
+        throw StateError('History row is no longer available');
+      }
+      return row;
+    },
+    hash: sal_ffi.getTransactionInfoHash,
+    decode: decode,
+    txids: txids,
+  );
 }

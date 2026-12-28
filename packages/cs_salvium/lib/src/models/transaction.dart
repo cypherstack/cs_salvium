@@ -16,6 +16,9 @@ class Transaction {
     required this.paymentId,
     required this.amount,
     required this.isSpend,
+    this.isPoolPending = false,
+    this.isFailed = false,
+    this.transfers = const [],
     required this.hash,
     required this.key,
     required this.timeStamp,
@@ -63,6 +66,9 @@ class Transaction {
 
   /// Flag indicating whether this transaction is a spend transaction.
   final bool isSpend;
+  final bool isPoolPending;
+  final bool isFailed;
+  final List<Recipient> transfers;
 
   /// The timestamp of when this transaction was created or recorded.
   final DateTime timeStamp;
@@ -77,8 +83,9 @@ class Transaction {
   final MinConfirms minConfirms;
 
   /// Flag indicating whether the transaction is confirmed.
-  bool get isConfirmed => !isPending;
+  bool get isConfirmed => !isFailed && !isPending;
 
   /// Flag indicating whether the transaction is pending (i.e., not yet confirmed).
-  bool get isPending => confirmations < minConfirms.value;
+  bool get isPending =>
+      !isFailed && (isPoolPending || confirmations < minConfirms.value);
 }

@@ -5,6 +5,7 @@ import 'dart:ffi';
 class PendingTransaction {
   PendingTransaction({
     required this.amount,
+    this.accountIndex = -1,
     required this.fee,
     required this.txid,
     required this.hex,
@@ -22,6 +23,9 @@ class PendingTransaction {
   /// The amount in atomic units being transferred in this transaction.
   /// Does not include the [fee].
   final BigInt amount;
+  final int accountIndex;
+  List<String> get txids => txid.split(';');
+  List<String> get hexes => hex.split(';');
 
   /// The transaction fee in atomic units.
   final BigInt fee;

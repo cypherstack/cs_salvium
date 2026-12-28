@@ -24,6 +24,8 @@ class Output {
   Output({
     required this.address,
     required this.hash,
+    this.accountIndex = -1,
+    this.addressIndex = -1,
     required this.keyImage,
     required this.value,
     required this.isFrozen,
@@ -40,6 +42,10 @@ class Output {
 
   /// The hash of the transaction in which this output was created.
   final String hash;
+
+  /// Unknown (-1) on legacy outputs. Verify against wallet2 before spending.
+  final int accountIndex;
+  final int addressIndex;
 
   /// The value of the output, in atomic units.
   final BigInt value;
@@ -74,6 +80,8 @@ class Output {
   Output copyWithFrozen(bool isFrozen) => Output(
         address: address,
         hash: hash,
+        accountIndex: accountIndex,
+        addressIndex: addressIndex,
         keyImage: keyImage,
         value: value,
         isFrozen: isFrozen,
