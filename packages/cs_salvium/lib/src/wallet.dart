@@ -28,71 +28,62 @@ abstract class Wallet {
   ///
   /// Additional calls to [startListeners] will be ignored if it is already running.
   void startListeners() {
-    _pollingTimer ??= Timer.periodic(
-      pollingInterval,
-      (_) {
-        try {
-          _poll();
-        } catch (error, stackTrace) {
-          for (final listener in getListeners()) {
-            listener.onError?.call(error, stackTrace);
+    if (_pollingTimer != null) return;
+    final epoch = ++_epoch;
+    _pollingTimer = Timer.periodic(pollingInterval, (_) async {
+      if (_polling || isClosed()) return;
+      _polling = true;
+      try {
+        final (changed, full, unlocked) = await pollAccounts();
+        if (epoch != _epoch || isClosed()) return;
+        final nodeHeight = getDaemonHeight();
+        final current = getCurrentWalletSyncingHeight();
+        final block = nodeHeight != _lastDaemonHeight;
+        for (final listener in getListeners()) {
+          if (epoch != _epoch || isClosed()) return;
+          if (changed) {
+            listener.onBalancesChanged?.call(
+              newBalance: full,
+              newUnlockedBalance: unlocked,
+            );
+          }
+          if (block) listener.onNewBlock?.call(nodeHeight);
+          if (current >= 0 &&
+              current <= nodeHeight &&
+              (block || current != _lastSyncHeight)) {
+            listener.onSyncingUpdate?.call(
+              syncHeight: current,
+              nodeHeight: nodeHeight,
+            );
           }
         }
-      },
-    );
+        _lastDaemonHeight = nodeHeight;
+        _lastSyncHeight = current;
+      } catch (error, stackTrace) {
+        if (epoch != _epoch || isClosed()) return;
+        for (final listener in getListeners()) {
+          listener.onError?.call(error, stackTrace);
+        }
+      } finally {
+        _polling = false;
+      }
+    });
   }
 
-  /// Stop polling the wallet, effectively stopping all listeners.
   void stopListeners() {
+    _epoch++;
     _pollingTimer?.cancel();
     _pollingTimer = null;
+    _lastDaemonHeight = _lastSyncHeight = null;
   }
 
+  int _epoch = 0;
+  bool _polling = false;
   int? _lastDaemonHeight;
   int? _lastSyncHeight;
-  BigInt? _lastBalanceUnlocked;
-  BigInt? _lastBalanceFull;
 
-  void _poll() async {
-    Logging.log?.d("Polling");
-
-    final full = getBalance();
-    final unlocked = getUnlockedBalance();
-    if (unlocked != _lastBalanceUnlocked || full != _lastBalanceFull) {
-      Logging.log?.d("listener.onBalancesChanged");
-      for (final listener in getListeners()) {
-        listener.onBalancesChanged
-            ?.call(newBalance: full, newUnlockedBalance: unlocked);
-      }
-    }
-    _lastBalanceUnlocked = unlocked;
-    _lastBalanceFull = full;
-
-    final nodeHeight = getDaemonHeight();
-    final heightChanged = nodeHeight != _lastDaemonHeight;
-    if (heightChanged) {
-      Logging.log?.d("listener.onNewBlock");
-      for (final listener in getListeners()) {
-        listener.onNewBlock?.call(nodeHeight);
-      }
-    }
-    _lastDaemonHeight = nodeHeight;
-
-    final currentSyncingHeight = getCurrentWalletSyncingHeight();
-    if (currentSyncingHeight >= 0 &&
-        currentSyncingHeight <= nodeHeight &&
-        (heightChanged || currentSyncingHeight != _lastSyncHeight)) {
-      Logging.log?.d("listener.onSyncingUpdate");
-      for (final listener in getListeners()) {
-        listener.onSyncingUpdate?.call(
-          syncHeight: currentSyncingHeight,
-          nodeHeight: nodeHeight,
-        );
-      }
-    }
-
-    _lastSyncHeight = currentSyncingHeight;
-  }
+  @protected
+  Future<(bool, BigInt, BigInt)> pollAccounts();
 
   Timer? _autoSaveTimer;
 
@@ -147,96 +138,6 @@ abstract class Wallet {
 
   // ===========================================================================
   // ======= Shared Internal ===================================================
-
-  /// Do not use this outside this library.
-  @protected
-  Future<List<String>> checkAndProcessInputs({
-    required List<Output> inputs,
-    required BigInt sendAmount,
-    required bool sweep,
-  }) async {
-    final inSum = inputs.map((e) => e.value).fold(BigInt.zero, (p, e) => p + e);
-    if (inSum < sendAmount) {
-      throw Exception("Not enough inputs to cover specified amount");
-    }
-
-    if (sweep) {
-      if (sendAmount != inSum) {
-        throw Exception(
-          "Sweep all found mismatch of amount to send and selected inputs total value",
-        );
-      }
-    } else {
-      if (sendAmount == inSum) {
-        throw Exception(
-          "Amount is equal to sum of input values. Did you mean to do a sweep?",
-        );
-      }
-      // if its not a sweep, normal logic should be fine so no need to do the
-      // expensive process below
-      return [];
-    }
-
-    await refreshOutputs();
-    final allUnusedOutputs = await getOutputs();
-    allUnusedOutputs.removeWhere((e) {
-      if (e.isFrozen) {
-        return true;
-      }
-
-      for (final input in inputs) {
-        if (input.keyImage == e.keyImage) {
-          return true;
-        }
-      }
-
-      return false;
-    });
-
-    final List<Output> frozen = [];
-    try {
-      for (final utxo in allUnusedOutputs) {
-        await freezeOutput(utxo.keyImage);
-        frozen.add(utxo.copyWithFrozen(true));
-      }
-
-      return frozen.map((e) => e.keyImage).toList(growable: false);
-    } catch (e, s) {
-      Logging.log?.e(
-        "checkAndProcessInputs temp. freezing failed.",
-        error: e,
-        stackTrace: s,
-      );
-      rethrow;
-    } finally {
-      // attempt to thaw any temp frozen outputs
-      for (final utxo in frozen) {
-        await thawOutput(utxo.keyImage);
-      }
-    }
-  }
-
-  /// Do not use this outside this library.
-  @protected
-  Future<void> postProcessInputs({
-    required List<String> keyImages,
-  }) async {
-    try {
-      for (final keyImage in keyImages) {
-        await thawOutput(keyImage);
-      }
-    } catch (e, s) {
-      Logging.log?.e(
-        "postProcessInputs failed.",
-        error: e,
-        stackTrace: s,
-      );
-      rethrow;
-    }
-  }
-
-  // ===========================================================================
-  // ======= Interface =========================================================
 
   @protected
   Future<void> refreshOutputs();
@@ -352,6 +253,24 @@ abstract class Wallet {
   // void setAccountLabel(int accountIdx, String label);
   // void setSubaddressLabel(int accountIdx, int addressIdx, String label);
 
+  /// All registered accounts, including empty and discovered accounts.
+  Future<List<Account>> getAccounts();
+
+  /// Register an account and persist it before returning.
+  Future<Account> createAccount({String label = ''});
+
+  /// Edit the label of the primary address of an account.
+  Future<void> setAccountLabel(int accountIndex, String label);
+
+  /// Register and persist the next address in the requested account.
+  Future<Address> createSubaddress(int accountIndex, {String label = ''});
+
+  Future<void> setSubaddressLabel(
+    int accountIndex,
+    int addressIndex,
+    String label,
+  );
+
   String getTxKey(String txid);
 
   /// Returns a transaction given it's [txid]/hash
@@ -435,6 +354,8 @@ abstract class Wallet {
   /// Commit/broadcast a transaction to the network.
   Future<void> commitTx(PendingTransaction tx);
 
+  Future<void> discardTx(PendingTransaction tx);
+
   // Future<String> signMessage(
   //   String message,
   //   MessageSignatureType type,
@@ -443,17 +364,10 @@ abstract class Wallet {
   // );
 
   /// Sign a message
-  Future<String> signMessage(
-    String message,
-    String address,
-  );
+  Future<String> signMessage(String message, String address);
 
   /// Verify a signed message
-  Future<bool> verifyMessage(
-    String message,
-    String address,
-    String signature,
-  );
+  Future<bool> verifyMessage(String message, String address, String signature);
 
   /// Convert a decimal amount string to atomic units.
   /// Returns null on invalid string format.

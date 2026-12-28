@@ -16,6 +16,7 @@ class Address {
     required this.value,
     required this.account,
     required this.index,
+    this.label = '',
   }) : assert(!account.isNegative && !index.isNegative);
 
   /// The actual Monero (or Wownero) address string.
@@ -27,6 +28,7 @@ class Address {
 
   /// The subaddress index within the specified account.
   final int index;
+  final String label;
 
   @override
   String toString() {

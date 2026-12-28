@@ -11,6 +11,7 @@ export 'src/enums/tx_type.dart';
 export 'src/enums/wownero_seed_type.dart';
 export 'src/logging.dart';
 export 'src/mnemonics/mnemonics.dart';
+export 'src/models/account.dart';
 export 'src/models/address.dart';
 export 'src/models/output.dart';
 export 'src/models/pending_transaction.dart';
