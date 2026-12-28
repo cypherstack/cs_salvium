@@ -8,6 +8,7 @@ import '../../cs_salvium.dart';
 import '../deprecated/get_height_by_date.dart';
 import '../isolated/account_history.dart';
 import '../isolated/input_selection.dart';
+import '../isolated/pending_drafts.dart';
 // ignore: unnecessary_import
 import '../enums/tx_type.dart'; // TODO: use directly once Output exposes typed asset/type fields
 import '../ffi_bindings/salvium_wallet_bindings.dart' as sal_ffi;
@@ -47,7 +48,7 @@ class SalviumWallet extends Wallet {
   }
 
   final _poll = AccountPoll();
-  final _drafts = Set<PendingTransaction>.identity();
+  late final _drafts = PendingDrafts(_dispose);
   bool _syncing = false;
   bool _refreshMayBeRunning = false;
   bool _paused = false;
@@ -58,14 +59,22 @@ class SalviumWallet extends Wallet {
   Future<T> _exclusive<T>(
     FutureOr<T> Function() operation, {
     bool payment = false,
+    bool invalidateDrafts = false,
   }) =>
       _run(() async {
         final wallet = _getWalletPointer();
+        // Retire old handles before an attempted change, including failures.
+        if (invalidateDrafts) _drafts.invalidate();
         _paused = true;
         try {
           if (_refreshMayBeRunning) {
             sal_ffi.pauseWalletRefresh(wallet);
-            await _store();
+            try {
+              await _store();
+            } catch (_) {
+              _drafts.invalidate();
+              rethrow;
+            }
             _refreshMayBeRunning = false;
           }
           return await operation();
@@ -696,6 +705,7 @@ class SalviumWallet extends Wallet {
           isLightWallet: isLightWallet,
           socksProxyAddress: socksProxyAddress,
         ),
+        invalidateDrafts: true,
       );
 
   Future<void> _connect({
@@ -707,7 +717,6 @@ class SalviumWallet extends Wallet {
     bool isLightWallet = false,
     String? socksProxyAddress,
   }) async {
-    _clearDrafts();
     final pointerAddress = _getWalletPointer().address;
 
     final initialized = await Isolate.run(() {
@@ -921,10 +930,10 @@ class SalviumWallet extends Wallet {
 
   /// returns true on success
   @override
-  Future<bool> rescanBlockchain() => _exclusive(_rescanBlockchain);
+  Future<bool> rescanBlockchain() =>
+      _exclusive(_rescanBlockchain, invalidateDrafts: true);
 
   Future<bool> _rescanBlockchain() async {
-    _clearDrafts();
     final address = _getWalletPointer().address;
     final result = await Isolate.run(() {
       return sal_ffi.rescanWalletBlockchain(Pointer.fromAddress(address));
@@ -1227,11 +1236,12 @@ class SalviumWallet extends Wallet {
   }
 
   @override
-  Future<bool> importKeyImages({required String filename}) =>
-      _exclusive(() => _importKeyImages(filename: filename));
+  Future<bool> importKeyImages({required String filename}) => _exclusive(
+        () => _importKeyImages(filename: filename),
+        invalidateDrafts: true,
+      );
 
   Future<bool> _importKeyImages({required String filename}) async {
-    _clearDrafts();
     final pointerAddress = _getWalletPointer().address;
     return await Isolate.run(() {
       return sal_ffi.importWalletKeyImages(
@@ -1242,52 +1252,40 @@ class SalviumWallet extends Wallet {
   }
 
   @override
-  Future<void> freezeOutput(String keyImage) => _exclusive(() async {
-        if (keyImage.isEmpty) {
-          throw Exception("Attempted freeze of empty keyImage.");
-        }
-
-        await _refreshOutputs();
-        final count = sal_ffi.getAllCoinsSize(_coinsPointer!);
-        for (int i = 0; i < count; i++) {
-          if (keyImage ==
-              sal_ffi.getKeyImageForCoinsInfo(
-                sal_ffi.getCoinInfoPointer(_coinsPointer!, i),
-              )) {
-            _clearDrafts();
-            sal_ffi.freezeCoin(_coinsPointer!, index: i);
-            return;
-          }
-        }
-
-        throw Exception(
-          "Can't freeze utxo for the gen keyImage if it cannot be found. *points at temple*",
-        );
-      });
+  Future<void> freezeOutput(String keyImage) => _setFrozen(keyImage, true);
 
   @override
-  Future<void> thawOutput(String keyImage) => _exclusive(() async {
-        if (keyImage.isEmpty) {
-          throw Exception("Attempted thaw of empty keyImage.");
-        }
+  Future<void> thawOutput(String keyImage) => _setFrozen(keyImage, false);
 
-        await _refreshOutputs();
-        final count = sal_ffi.getAllCoinsSize(_coinsPointer!);
-        for (int i = 0; i < count; i++) {
-          if (keyImage ==
-              sal_ffi.getKeyImageForCoinsInfo(
-                sal_ffi.getCoinInfoPointer(_coinsPointer!, i),
-              )) {
-            _clearDrafts();
-            sal_ffi.thawCoin(_coinsPointer!, index: i);
-            return;
+  Future<void> _setFrozen(String image, bool frozen) => _exclusive(
+        () async {
+          if (image.isEmpty) throw ArgumentError('Missing key image');
+          await _refreshOutputs();
+          final coins = _coinsPointer!;
+          final count = sal_ffi.getCoinsCount(coins);
+          int? index;
+          for (var i = 0; i < count; i++) {
+            final row = sal_ffi.getCoinInfoPointer(coins, i);
+            if (row == nullptr) throw StateError('Missing output row');
+            if (image != sal_ffi.getKeyImageForCoinsInfo(row)) continue;
+            if (index != null) throw StateError('Ambiguous key image');
+            index = i;
           }
-        }
-
-        throw Exception(
-          "Can't thaw utxo for the gen keyImage if it cannot be found. *points at temple*",
-        );
-      });
+          if (index == null) throw StateError('No matching output');
+          if (frozen) {
+            sal_ffi.freezeCoin(coins, index: index);
+          } else {
+            sal_ffi.thawCoin(coins, index: index);
+          }
+          final updated = sal_ffi.getCoinInfoPointer(coins, index);
+          if (updated == nullptr ||
+              sal_ffi.getKeyImageForCoinsInfo(updated) != image ||
+              sal_ffi.isFrozenCoinsInfo(updated) != frozen) {
+            throw StateError('Could not update output freeze state');
+          }
+        },
+        invalidateDrafts: true,
+      );
 
   @override
   Future<PendingTransaction> createTx({
@@ -1479,32 +1477,21 @@ class SalviumWallet extends Wallet {
     }
   }
 
-  void _clearDrafts() {
-    for (final tx in _drafts) {
-      sal_ffi.disposeTransaction(
+  void _dispose(PendingTransaction tx) => sal_ffi.disposeTransaction(
         _getWalletPointer(),
         Pointer.fromAddress(tx.pointerAddress),
       );
-    }
-    _drafts.clear();
-  }
 
   @override
-  Future<void> discardTx(PendingTransaction tx) => _run(() {
-        if (_drafts.remove(tx)) {
-          sal_ffi.disposeTransaction(
-            _getWalletPointer(),
-            Pointer.fromAddress(tx.pointerAddress),
-          );
-        }
-      });
+  Future<void> discardTx(PendingTransaction tx) =>
+      _run(() => _drafts.discard(tx));
 
   @override
   Future<void> commitTx(PendingTransaction tx) =>
       _exclusive(() => _commitTx(tx), payment: true);
 
   Future<void> _commitTx(PendingTransaction tx) async {
-    if (!_drafts.remove(tx)) throw StateError('Unknown or expired draft');
+    _drafts.take(tx);
     final pointer = Pointer<Void>.fromAddress(tx.pointerAddress);
     try {
       _account(tx.accountIndex);
@@ -1623,7 +1610,7 @@ class SalviumWallet extends Wallet {
     stopAutoSaving();
     await _tail;
     stopSyncing();
-    _clearDrafts();
+    _drafts.invalidate();
     if (save) await _store();
     if (!sal_wm_ffi.closeWallet(
       _walletManagerPointer,

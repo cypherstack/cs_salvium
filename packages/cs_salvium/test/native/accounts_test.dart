@@ -127,6 +127,8 @@ void main() {
             throwsStateError,
           );
         }
+        await expectLater(wallet.freezeOutput('missing'), throwsStateError);
+        await expectLater(wallet.thawOutput('missing'), throwsStateError);
         final forged = PendingTransaction(
           amount: BigInt.one,
           fee: BigInt.one,
